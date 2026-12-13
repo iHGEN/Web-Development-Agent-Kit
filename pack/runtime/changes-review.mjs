@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readChangeSet, runAutoFix } from "./changes-autofix.mjs";
+import { resolveChangesReviewIntent } from "./changes-review-intent.mjs";
 
 const DEFAULT_SELECTION = "Current staged, unstaged and relevant untracked changes; exclude committed changes.";
 const DEFAULT_TIMEOUT_SECONDS = 600;
@@ -84,6 +85,14 @@ function trustedProgram(project, env, program, overrideKey) {
 }
 
 async function codexSession(executable, project, prompt, sandbox, phase, timeoutSeconds = DEFAULT_TIMEOUT_SECONDS) {
+  const phasePrompt = [
+    `Assigned Web Kit worker phase: ${phase}. The parent changes-review.mjs/@autofix workflow has already launched this fresh independent session.`,
+    "Perform only this assigned phase. The original request below supplies task intent; its @autofix tag does not ask this worker to launch the workflow again. Do not start another changes-review, code-review, task-handoff review, supervisor transition, or task-registration workflow for this assignment. The parent owns the subsequent fix/verification/re-review phases and the gated PR step. Do not modify or complete another tracked implementation job. Preserve project safety, scope and source-integrity requirements.",
+    phase === "fix" || phase === "verify"
+      ? "For this fix/verification phase, relevant regression tests may launch their own disposable review fixtures. Such fixtures do not authorize another review workflow for the real project."
+      : "For this source-review phase, do not run project code or tests, including regression fixtures; assess any supplied executed-check evidence without re-executing it.",
+    prompt,
+  ].join("\n\n");
   const childEnv = { ...process.env, WEB_KIT_SIMPLE_REVIEW_ACTIVE: "1", WEB_KIT_CONTEXT_SUPERVISOR_BYPASS: "1" };
   childEnv.WEB_KIT_REVIEW_PHASE = phase;
   for (const key of ["WEB_KIT_CONTEXT_SUPERVISOR_ACTIVE", "WEB_KIT_SUPERVISOR_ID", "WEB_KIT_LAUNCH_ID",
@@ -109,7 +118,7 @@ async function codexSession(executable, project, prompt, sandbox, phase, timeout
     ]),
   ];
   const child = spawn(executable.command, [...executable.prefix, ...shellCredentialPolicy,
-    "exec", "--json", "--ephemeral", "--sandbox", sandbox, "-C", project, prompt], {
+    "exec", "--json", "--ephemeral", "--sandbox", sandbox, "-C", project, phasePrompt], {
     cwd: project, env: childEnv, stdio: ["ignore", "pipe", "inherit"], windowsHide: true, shell: false,
     // POSIX: put the provider and its ordinary descendants in a private
     // process group. Killing only the direct child leaves shell/tool children
@@ -224,14 +233,14 @@ function strictReviewPrompt(request, selection, changed, extra = "", final = fal
     "Challenge the change vigorously, without a finding quota: authorization/access control, injection, secrets, supply chain, privacy, validation, correctness, edge cases, concurrency, retries, errors, compatibility, architecture, performance, resource cleanup, accessibility and test gaps when applicable. Mark genuinely irrelevant categories N/A.",
     "For each verified finding, use P0 (critical), P1 (high), P2 (medium) or P3 (low), precise changed file/line, trigger, impact, reproduction/evidence and minimal fix. Distinguish verified bugs from hypotheses and never claim every bug has been found.",
     "Score applicable categories 0–5: security 25%, architecture 20%, correctness 20%, testing 15%, performance 10%, maintainability 10%. Do not let a high score override a blocker.",
-    "Do not edit files, create review records, run project code/tests, change Git state, approve code or open a PR. Report checks as NOT RUN unless actual prior evidence was supplied.",
+    `Do not edit files, create review records, run project code/tests, change Git state, commit, push or open a PR. ${final ? "Assess readiness from the supplied executed-check evidence and your independent source review; the parent owns the publication decision. Do not launch another review or task-registration workflow to make that assessment." : "This initial review reports findings and does not assess PR readiness."} Report checks as NOT RUN unless actual prior evidence was supplied.`,
     `Return one report with: Scope, Findings, Security checks, Coverage, Checks, Gaps, category scores and overall score, Remaining P0-P2 findings, and an exact final line ${final ? "'PR readiness: READY TO OPEN PR', 'PR readiness: NOT READY' or 'PR readiness: VERIFICATION BLOCKED' according to the evidence" : "'PR readiness: NOT ASSESSED'"}. ${final ? "Before the final readiness line, include 'Unresolved findings (JSON): []' if no P0-P2 findings remain, otherwise a valid JSON array of {severity,file,summary} objects. Never contradict this array in Findings or Remaining findings." : ""} Do not invent successful checks or findings.`,
     extra,
   ].filter(Boolean).join("\n\n");
 }
 
 async function review(argv) {
-  const args = options(argv);
+  const args = resolveChangesReviewIntent(options(argv));
   if (args.help) {
     process.stdout.write("Usage: node .agent-core/bin/changes-review.mjs [--request TEXT] [--selection TEXT] [--project PATH] [--auto-fix=true|false|@autofix] [--no-pr] [--base BRANCH] [--timeout SECONDS]\nStrict scoped review; @autofix fixes and verifies; --no-pr applies fixes locally without publishing.\n");
     return;

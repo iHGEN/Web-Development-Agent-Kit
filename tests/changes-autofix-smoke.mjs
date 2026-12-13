@@ -26,6 +26,10 @@ const env = {
   WEB_KIT_REVIEW_TEST_CAPTURE: capture,
   WEB_KIT_REVIEW_TEST_PROMPT_CAPTURE: reviewPrompt,
 };
+// The verifier may run this suite; its own temporary fixture is a separate
+// test workflow and must not inherit the parent's orchestration markers.
+delete env.WEB_KIT_SIMPLE_REVIEW_ACTIVE;
+delete env.WEB_KIT_REVIEW_PHASE;
 function run(command, args, cwd = project, overrides = {}) {
   return spawnSync(command, args, { cwd, encoding: "utf8", timeout: 60000, maxBuffer: 8 * 1024 * 1024,
     env: { ...env, ...overrides }, windowsHide: true });
@@ -281,6 +285,35 @@ try {
   assert.equal(fs.readFileSync(path.join(project, "src", "feature.js"), "utf8"), worktreeBefore);
 
   fs.rmSync(capture);
+  // A caller forwarding the exact user's shortcut must not silently lose
+  // autofix merely because it omitted a duplicate CLI flag.
+  const requestShortcut = [path.join(source, "bin", "web-kit-entry.js"), "review", "--project", project,
+    "--request", "review these changes @autofix"];
+  const requestOnly = run(process.execPath, requestShortcut);
+  assert.equal(requestOnly.status, 0, requestOnly.stderr);
+  assert.match(requestOnly.stdout, /PR: https:\/\/github.com\/fixture\/project\/pull\/123/);
+  assert(fs.existsSync(capture), "The direct shortcut must complete the gated mock PR path.");
+  assert.equal(git(["status", "--porcelain=v1"]), statusBefore);
+  assert.equal(git(["show", ":src/feature.js"]), stagedBefore);
+  fs.rmSync(capture);
+  for (const extra of [["--auto-fix=false"], ["--request", 'Explain "review these changes @autofix"']]) {
+    const command = extra[0] === "--request" ? requestShortcut.slice(0, -2).concat(extra) : requestShortcut.concat(extra);
+    const reportOnly = run(process.execPath, command);
+    assert.equal(reportOnly.status, 0, reportOnly.stderr);
+    assert.doesNotMatch(reportOnly.stdout, /Fixes and executed checks|PR: https:/);
+    assert(!fs.existsSync(capture), "Read-only overrides and quoted examples must not create PRs.");
+    assert.equal(git(["status", "--porcelain=v1"]), statusBefore);
+  }
+  const conflictingRequest = run(process.execPath, requestShortcut.slice(0, -1).concat("review these changes @autofix --no-pr", "--no-pr=false"));
+  assert.notEqual(conflictingRequest.status, 0);
+  assert.match(conflictingRequest.stderr, /Conflicting PR instructions/);
+  assert.doesNotMatch(conflictingRequest.stderr, /Starting fresh Codex/);
+  assert(!fs.existsSync(capture));
+  const selectedShortcut = run(process.execPath, requestShortcut.concat("--selection", "src/feature.js"));
+  assert.notEqual(selectedShortcut.status, 0);
+  assert.match(selectedShortcut.stderr, /omit --selection/);
+  assert.doesNotMatch(selectedShortcut.stderr, /Starting fresh Codex/);
+
   const audited = run(process.execPath, args, project, { WEB_KIT_REVIEW_TEST_MODE: "audit-pass" });
   assert.equal(audited.status, 0, `A successful independent audit should not prevent a verified PR: ${audited.stderr}`);
   assert.match(audited.stdout, /PR: https:\/\/github.com\/fixture\/project\/pull\/123/);
@@ -898,7 +931,8 @@ try {
   cleanIsolatedWorktrees();
   assert.equal(git(["status", "--porcelain=v1"]), statusBefore, "Rollback must preserve the original Git status");
 
-  const localOnly = run(process.execPath, noPrArgs, project, { WEB_KIT_REVIEW_GH_BIN: path.join(project, "missing-gh") });
+  const requestLocalOnly = requestShortcut.slice(0, -1).concat("review these changes @autofix --no-pr");
+  const localOnly = run(process.execPath, requestLocalOnly, project, { WEB_KIT_REVIEW_GH_BIN: path.join(project, "missing-gh") });
   assert.equal(localOnly.status, 0, `Local-only fix must not require GitHub CLI: ${localOnly.stderr}`);
   assert.match(localOnly.stdout, /COMPLETED LOCALLY/);
   assert.match(localOnly.stdout, /No commit, push, or PR/);

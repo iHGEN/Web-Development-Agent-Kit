@@ -4,11 +4,24 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import assert from "node:assert/strict";
 
 const args = process.argv.slice(2);
 const phase = process.env.WEB_KIT_REVIEW_PHASE;
 const project = args[args.indexOf("-C") + 1];
 const sandbox = args[args.indexOf("--sandbox") + 1];
+const workerPrompt = args.at(-1);
+assert(workerPrompt.includes(`Assigned Web Kit worker phase: ${phase}.`), "Every worker must receive its assigned phase before the original request.");
+assert(workerPrompt.includes("Do not start another changes-review, code-review, task-handoff review"), "The wrapper must prevent recursive workflow routing in every phase.");
+if (phase === "fix" || phase === "verify") {
+  assert(workerPrompt.includes("relevant regression tests may launch their own disposable review fixtures"), "Fix and verification phases may run relevant isolated regression fixtures.");
+} else {
+  assert(workerPrompt.includes("do not run project code or tests, including regression fixtures"), "Source-review phases must remain read-only and must not execute project code.");
+}
+if (phase === "re-review") {
+  assert(workerPrompt.includes("Assess readiness from the supplied executed-check evidence"), "The final reviewer must be allowed to assess readiness.");
+  assert(!workerPrompt.includes("change Git state, approve code or open a PR"), "A contradictory approval prohibition must not block final assessment.");
+}
 if (phase === "review" && process.env.WEB_KIT_REVIEW_TEST_PROMPT_CAPTURE) {
   fs.writeFileSync(process.env.WEB_KIT_REVIEW_TEST_PROMPT_CAPTURE, args.at(-1));
 }

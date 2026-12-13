@@ -13,8 +13,9 @@ const safeId = value => typeof value === "string" && /^[a-zA-Z0-9._-]{1,120}$/.t
 const inside = (root, file) => file === root || file.startsWith(root + path.sep);
 export const suites = [
   { id: "proxy", file: "tests/review-sandbox-proxy-smoke.mjs", native: [] },
+  { id: "installation-stability", file: "tests/review-installation-stability-smoke.mjs", native: [] },
   { id: "sandbox", file: "tests/review-sandbox-smoke.mjs", native: ["Native read/write, aliases and descendant isolation: PASS", "Real Codex contained app-server startup and unchanged runtime ID: PASS"] },
-  { id: "rules", file: "tests/review-rules-isolation-smoke.mjs", native: ["Real Codex allow-rule classification: PASS", "Native allow-rule read/write enforcement through the runner: PASS", "Native unsafe runtime ID guard before provider startup: PASS"] },
+  { id: "rules", file: "tests/review-rules-isolation-smoke.mjs", native: ["Real Codex allow-rule classification: PASS", "Native allow-rule read/write enforcement through the runner: PASS", "Native unsafe runtime ID guard before provider startup: PASS", "Native runtime metadata recovery and post-inference rejection: PASS"] },
   { id: "acceptance", file: "tests/review-isolation-acceptance-smoke.mjs", native: [] },
 ];
 

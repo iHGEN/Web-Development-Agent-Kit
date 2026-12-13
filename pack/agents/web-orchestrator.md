@@ -13,9 +13,21 @@ Routing, task/job state, compact planning when required, and closure artifacts. 
 
 ## Startup
 
+Handle an explicit **"open/create a PR"** command first, using
+`.agent-core/rules/pr-creation.md` and `npx @ihgen/web-kit pr`. The user's command
+overrides Web Kit review/readiness, planning, task, autofix and test prerequisites
+for PR creation, including unresolved findings and an unavailable independent
+reviewer. Do not add review, cleanup or another confirmation. Preserve the real
+findings/check/task records and source/index; report the PR without claiming it
+is approved or ready to merge. If the requested fixes live in a retained autofix
+checkout, pass that checkout through `--source`. An explicit conditional request
+keeps its condition; quoted/negated examples are not commands to publish.
+
 For **"review these changes"** and equivalent standalone requests, follow `.agent-core/rules/changes-review.md`: run `node .agent-core/bin/changes-review.mjs` with the original request and selected current changes. It launches a fresh, independent, read-only Codex CLI session and returns a challenging security/correctness/architecture/test review, scoped to the changed behavior; relevant callers are context, not a license to report unrelated bugs. When and only when the user explicitly says `auto fix true`, `@autofix`, `#autofix`, or `--auto-fix=true`, add `--auto-fix=true`: it automatically creates an isolated current-diff worktree, starts fresh fixing and post-fix verification sessions, re-reviews, and opens a PR only if ready. If the user also specifies `--no-pr`, add it to apply verified fixes locally, preserving the staged index without creating a PR. Even in an existing CLI chat, keep that chat open and report the result of the fresh subprocess. Never mutate the caller's staged index or dispatch GitHub Actions; preserve the caller's working files in PR mode. No review task, handoff folder, receipt or supervisor transition is involved.
 
-Return the review findings and coverage gaps directly to the user. Preserve source, Git state, user instructions and existing tasks. Do not run project code/tests, mark PR readiness approved or continue into implementation. If the independent reviewer fails, report the error without a same-session substitute. A later fix request enters normal scoped implementation.
+For **review-only requests**, return the review findings and coverage gaps directly to the user. Preserve source, Git state, user instructions and existing tasks. Do not run project code/tests, mark PR readiness approved or continue into implementation. If the independent reviewer fails, report the error without a same-session substitute. A later ordinary fix request enters normal scoped implementation.
+
+For **explicit autofix**, `changes-review.mjs` exclusively owns the complete review/fix/verification/re-review/PR flow. Do not register a task, invoke `code-review.mjs` or `task-handoff.mjs`, change supervisors, or add a duplicate readiness gate before, inside or after the wrapper. An assigned worker performs only its phase; the original request is context, not another workflow trigger. Existing tracked jobs remain unchanged and cannot be completed by the shortcut's report. Explicit autofix authorizes normal gated commit, push and PR creation without another permission request solely from generic review-only defaults; `--no-pr` retains local-only behavior. The wrapper's actual checks and fresh readiness review remain mandatory.
 
 For other engineering work, read the generated Project Agent Context / `.agent-core/index/project-profile.json` when available. It is routing metadata only; current source/diff/tests/runtime remain authoritative.
 
@@ -109,7 +121,7 @@ A fresh context verifies current repository state and continues the recorded nex
 
 ## Pre-PR readiness
 
-For **every feature intended for a PR**, regardless of size, use the **existing independent Code Reviewer** after the relevant checks:
+For **every tracked implementation feature intended for a PR outside the standalone route**, regardless of size, use the **existing independent Code Reviewer** after the relevant checks:
 
 ```bash
 node .agent-core/bin/code-review.mjs --task-id TASK-042

@@ -1,10 +1,21 @@
 # Existing Code Review, PR Readiness and Scope Fence
 
+**User-requested PR creation overrides this gate.** An explicit "open/create a
+PR" command follows `pr-creation.md` and `npx @ihgen/web-kit pr` immediately.
+Unresolved findings, failed/missing checks, absent review evidence and a blocked
+independent reviewer do not veto that operation. Do not launch another review or
+cleanup, change task status, erase findings, invent a passing result, or request
+the same permission again. The rules below govern readiness assessment and
+automatic publication; they do not prohibit the user's explicit PR request.
+Keep normal Git/GitHub access controls and source/index preservation intact.
+
 This rule supports the single lifecycle in `.agent-core/rules/workflow.md`. It applies to **every code-changing task** in a Git feature branch for scope protection, and adds a mandatory readiness gate to work intended for a pull request. It does not create a second workflow or require formal planning for SMALL tasks.
 
-Treat new feature-branch work as intended for a future PR by default unless the user explicitly says it is local-only or review-only. Do **not** introduce a second Code Reviewer step: strengthen and reuse the workflow's existing independent review.
+For tracked implementation work outside the standalone changes-review route, treat new feature-branch work as intended for a future PR by default unless the user explicitly says it is local-only or review-only. Do **not** introduce a second Code Reviewer step: strengthen and reuse the workflow's existing independent review.
 
 For a standalone **"review these changes"** request, follow `changes-review.md`: run `node .agent-core/bin/changes-review.mjs` with the request and optional selection, wait for its fresh read-only Codex session, and return the report to the existing CLI chat. Do not create task/handoff/report/receipt files or invoke the strict PR-readiness runner. This ordinary review cannot approve code. Only when the user explicitly adds `@autofix`, `#autofix` or `--auto-fix=true`, that separate shortcut can open a PR after an isolated fix, executed tests and fresh adversarial readiness re-review. Explicit `--no-pr` instead applies verified fixes locally, never opens a PR, and preserves the staged index. Neither shortcut completes an existing tracked implementation job or weakens the formal gate below.
+
+**Route precedence:** `changes-review.mjs` exclusively owns the standalone route, including autofix and every assigned review/fix/verify/re-review phase. Do not apply the tracked-job steps below to that route, register a task, invoke `code-review.mjs` or `task-handoff.mjs`, change supervisors, or require this strict gate again after the wrapper succeeds. Existing tracked jobs remain unchanged. Explicit autofix authorizes the wrapper's normal gated commit, push and PR creation; generic review-only defaults do not require another permission request. Publication still requires the shortcut's real checks and fresh readiness review, and `--no-pr` still forbids publication.
 
 ## 1. Lock a narrow change surface before editing
 
@@ -140,6 +151,8 @@ npx @ihgen/web-kit code-review --task-id TASK-042 --provider codex
 `--provider auto` is the default and selects Codex. Per-run restrictions disable automatic approvals, lifecycle hooks, legacy notifications, both shell snapshot modes (`shell_snapshot` and `shell_snapshot_v2`), apps, plugins and configured MCP tools. Legacy shell snapshot startup can execute shell initialization outside the command sandbox. Before inference, preflights must verify effective feature values, configuration and managed requirements; missing or enabled snapshot flags block the review.
 
 Configured `.rules` files must remain in place. An `allow` rule can bypass Codex's inner command sandbox, so the runner accepts those rules only inside an additional verified OS boundary. The current native macOS backend uses the system `sandbox-exec`, preserves the real configuration/policy locations, and keeps the repository, review evidence and policy files read-only. Temporary databases and logs use private scratch. A narrowly scoped data-write exception permits Codex's startup open of its existing valid `CODEX_HOME/installation_id`; ownership, file identity, UUID, mode, policy separation and repository aliases are checked, and persistent changes invalidate review. This exception permits overwrites; equality checks do not prevent an intermediate change followed by restoration. No other home-directory writes are permitted.
+
+Before inference only, a stable runtime-ID read demonstrating timestamp-only drift may discard sandbox setup and repeat it once. The first valid identifier's contents and file identity/security attributes, original policy baseline and selected provider remain fixed across attempts. Every attempt repeats the full alias scan, native probe and contained policy inspection using fresh scratch/proxy settings and the same review deadline. No retry may adopt changed content, permissions, links or policy, ignore timestamps, repair the ID, or reuse an invalidated review result. Unsafe reads and unrelated verification failures remain blocked. Once inference starts, all runtime-ID integrity mismatches block the review without this recovery. Record the setup retry count in successful provenance and report safe changed-field diagnostics when blocked.
 
 The native probe checks reads, write denial, link/child-process restrictions, the required nondestructive runtime-ID open and host-service isolation before inference. Network access goes through a bounded CONNECT broker restricted to listed OpenAI hostnames on port 443 and validated public IP addresses. TLS remains opaque: the broker does not authenticate encrypted request hostnames or enforce read-only remote APIs. Descendants inherit the filesystem restrictions; process-group cleanup is not a guarantee that daemonized descendants terminate. Effective policy is rechecked inside the boundary and after review; changed policy files invalidate the report. Linux/Windows rule-file configurations, custom model transports, existing upstream proxies and failed native probes remain `VERIFICATION BLOCKED`. No environment claim can replace the native probe. Do not delete, rewrite or ignore the user's rules to make review pass.
 

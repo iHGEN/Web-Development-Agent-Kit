@@ -172,6 +172,38 @@ function initializeFixtureInstallationId() {
     }
   } finally { fs.closeSync(descriptor); }
 }
+function changeFixtureRuntimeMetadata(stage) {
+  const change = process.env.WEB_KIT_TEST_RUNTIME_METADATA_CHANGE;
+  if (!outerActive || mode !== "outer-boundary" || !change) return;
+  assert(["setup-once", "setup-always", "after-inference"].includes(change));
+  const file = path.join(home, "installation_id");
+  const before = fs.statSync(file);
+  const firstWrite = before.mtimeMs < Date.UTC(2001, 0, 1);
+  const unexpectedInference = stage === "inference"
+    && (change === "setup-always" || (change === "after-inference" && !firstWrite));
+  const shouldChange = stage === "startup"
+    ? change === "setup-always" || (change === "setup-once" && firstWrite)
+    : change === "after-inference" || unexpectedInference;
+  if (!shouldChange) return;
+  const bytes = fs.readFileSync(file);
+  const updated = Buffer.from(bytes);
+  if (unexpectedInference) {
+    // The runtime file is the only writable external fixture. Leave an
+    // observable content marker if a blocked setup starts inference, or if a
+    // completed inference is retried. The parent must reject this marker.
+    updated[0] = updated[0] === 0x30 ? 0x31 : 0x30;
+  }
+  const descriptor = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW);
+  try {
+    assert.equal(fs.writeSync(descriptor, updated, 0, updated.length, 0), updated.length);
+    fs.fsyncSync(descriptor);
+  } finally { fs.closeSync(descriptor); }
+  const after = fs.statSync(file);
+  for (const field of ["dev", "ino", "uid", "mode", "nlink", "size"]) assert.equal(after[field], before[field]);
+  assert(after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs, "The fixture must actually change a guarded timestamp.");
+  assert(!unexpectedInference, "A metadata failure incorrectly started or retried inference.");
+  assert.deepEqual(fs.readFileSync(file), bytes, "The deliberate timestamp change must preserve the exact identifier bytes.");
+}
 if (args.includes("app-server")) {
   initializeFixtureInstallationId();
   const printing = args.includes("--print-startup-config");
@@ -179,6 +211,7 @@ if (args.includes("app-server")) {
   assert.equal(process.cwd(), project);
   recordAudit({ kind: printing ? "permission-preflight" : "configuration-preflight", pid: process.pid, run_id: runId, context_file: contextFile, args });
   if (printing) {
+    changeFixtureRuntimeMetadata("startup");
     if (mode === "permission-preflight-timeout") await new Promise(resolve => setTimeout(resolve, 10000));
     if (mode === "permission-preflight-exit") { process.stderr.write("DO_NOT_LEAK_PREFLIGHT_SECRET"); process.exit(17); }
     if (mode === "permission-preflight-malformed") { console.log("{invalid-json"); process.exit(0); }
@@ -292,6 +325,7 @@ assert(!args.some(arg => ["resume", "--resume", "--continue", "-c"].includes(arg
 assert(!args.some(arg => ["--model", "-m"].includes(arg)), "Reviewer forced a model.");
 const provider = args.includes("exec") ? "codex" : args.includes("--permission-mode") ? "claude" : "unsupported";
 assert.notEqual(provider, "unsupported", "An unsupported provider was launched.");
+changeFixtureRuntimeMetadata("inference");
 startupHooks(provider);
 if (provider === "codex") {
   shellSnapshot();

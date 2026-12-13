@@ -13,6 +13,7 @@ const REVIEW_VALUE_OPTIONS = new Set(["--base", "--provider", "--timeout"]);
 const REVIEW_FLAGS = new Set(["--deep", "--scan-only", "--no-scanners", "--json", "--fail-on-blocking"]);
 const CODE_REVIEW_VALUE_OPTIONS = new Set(["--project", "--task-id", "--provider", "--timeout"]);
 const CODE_REVIEW_FLAGS = new Set(["--json", "--help", "-h"]);
+const PR_VALUE_OPTIONS = new Set(["--project", "--source", "--base", "--title", "--body-file"]);
 
 function runNode(file, args, options = {}) {
   const result = spawnSync(process.execPath, [file, ...args], { stdio: "inherit", windowsHide: true, ...options });
@@ -164,7 +165,75 @@ function runCodeReview(rawArgs) {
   return runNode(engine, review, { cwd: project });
 }
 
+function runPrOpen(rawArgs) {
+  const args = rawArgs[0] === "create" ? rawArgs.slice(1) : rawArgs;
+  const values = new Map();
+  let help = false, draft;
+  for (let i = 0; i < args.length; i += 1) {
+    const separator = args[i].indexOf("=");
+    const name = separator < 0 ? args[i] : args[i].slice(0, separator);
+    const inline = separator < 0 ? undefined : args[i].slice(separator + 1);
+    if ((name === "--help" || name === "-h") && inline === undefined) {
+      if (help) throw new Error("Help may only be supplied once.");
+      help = true;
+    } else if (name === "--draft") {
+      if (draft !== undefined) throw new Error("--draft may only be supplied once.");
+      const value = inline ?? (["true", "false"].includes(args[i + 1]) ? args[++i] : "true");
+      if (!["true", "false"].includes(value)) throw new Error("--draft must be true or false.");
+      draft = value === "true";
+    } else if (PR_VALUE_OPTIONS.has(name)) {
+      if (values.has(name)) throw new Error(name + " may only be supplied once.");
+      const value = inline ?? args[++i];
+      if (!value || value.startsWith("--") || value.includes("\0")) throw new Error(name + " requires a value.");
+      values.set(name, value);
+    } else {
+      throw new Error("Unknown PR option: " + args[i] + ". Use an explicit pr or open-pr command; --request and --no-pr are not supported.");
+    }
+  }
+  if (help) {
+    console.log([
+      "iHGEN Web Kit Explicit PR Creation", "", "Usage:",
+      "  npx @ihgen/web-kit pr [create] [options]", "  npx @ihgen/web-kit open-pr [options]", "",
+      "Options:", "  --project <path>   Installed project. Default: current directory.",
+      "  --source <path>    Checkout to publish. Default: the installed project.",
+      "  --base <branch>    Target branch. Default: the GitHub default branch.",
+      "  --title <text>     Pull request title.",
+      "  --body-file <path> Explicit description file; actual status is appended.",
+      "  --draft           Create a draft PR.", "  --help, -h        Show this help.", "",
+      "Creates a PR at the user's explicit request without Web Kit review, planning,",
+      "fixing or readiness gates. Existing findings and task status remain unchanged.",
+      "Includes existing branch commits and current nonignored changes. Dirty source",
+      "is committed in a separate checkout; the original files and index are preserved.",
+      "Use --source for a retained checkout containing the requested fixes.",
+      "Normal Git hooks, source integrity, authentication and GitHub constraints apply.",
+    ].join("\n"));
+    return 0;
+  }
+  // Resolve path flags against the caller's cwd exactly once before changing cwd.
+  const project = resolve(values.get("--project") || process.cwd());
+  values.set("--project", project);
+  for (const name of ["--source", "--body-file"]) {
+    if (values.has(name)) values.set(name, resolve(values.get(name)));
+  }
+  const engine = join(project, ".agent-core", "bin", "pr-open.mjs");
+  if (!existsSync(engine)) {
+    console.error("Explicit PR creation is missing. Run Web Kit update separately, then retry pr.");
+    return 1;
+  }
+  const forwarded = [...values].flatMap(([name, value]) => [name, value]);
+  if (draft !== undefined) forwarded.push("--draft=" + draft);
+  return runNode(engine, forwarded, { cwd: project });
+}
+
 const args = process.argv.slice(2);
+if (args[0] === "pr" || args[0] === "open-pr") {
+  try {
+    process.exit(runPrOpen(args.slice(1)));
+  } catch (error) {
+    console.error("[Web Kit] " + error.message);
+    process.exit(2);
+  }
+}
 if (args[0] === "review" || args[0] === "changes-review") {
   const reviewArgs = args.slice(1);
   const projectIndex = reviewArgs.findIndex(arg => arg === "--project" || arg.startsWith("--project="));
@@ -218,6 +287,7 @@ if (args[0] === "progress" || args[0] === "status") {
 
 const status = runNode(legacyCli, args);
 if ((args.includes("--help") || args.includes("-h") || args[0] === "help") && status === 0) {
+  console.log("Explicit PR creation:\n  npx @ihgen/web-kit pr\n  npx @ihgen/web-kit pr --source <checkout>\n  npx @ihgen/web-kit open-pr --draft\n  Opens the requested snapshot without Web Kit review or readiness gates; existing findings and task status are retained.\n");
   console.log("Strict, scoped changes review:\n  npx @ihgen/web-kit review\n  npx @ihgen/web-kit review @autofix\n  npx @ihgen/web-kit review @autofix --no-pr\n  npx @ihgen/web-kit review --auto-fix=true\n  Fresh read-only security/quality review; optional fresh fix-and-re-review with a gated PR or local-only fixes.\n");
   console.log("PR-readiness review:\n  npx @ihgen/web-kit code-review --task-id <id>\n  Runs the installed reviewer without installing/updating the project.\n");
   console.log("Security review:\n  npx @ihgen/web-kit security-review\n  Inside AI providers: run security-review\n");
