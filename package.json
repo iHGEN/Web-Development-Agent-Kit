@@ -1,6 +1,6 @@
 {
   "name": "@ihgen/web-kit",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "iHGEN Web Development Agent Kit installer and project-aware agent bootstrapper",
   "type": "module",
   "bin": {
@@ -8,6 +8,7 @@
   },
   "scripts": {
     "test:local-instructions": "node tests/local-ai-instructions-smoke.mjs",
+    "test:pr-creation": "node tests/pr-open-smoke.mjs",
     "test:review-isolation": "node scripts/verify-review-isolation.mjs --portable",
     "verify:review-isolation": "node scripts/verify-review-isolation.mjs"
   },

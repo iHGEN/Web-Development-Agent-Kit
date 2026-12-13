@@ -9,7 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { captureReviewSnapshot, sameReviewSnapshot, validateReviewReport, storeReviewArtifact } from "./review-contract.mjs";
 import { sourceDigest } from "./quality-pipeline.mjs";
-import { checkExistingInstallationId, createReviewSandbox } from "./review-sandbox.mjs";
+import { checkExistingInstallationId, createReviewSandbox, withStableRuntimeInstallation } from "./review-sandbox.mjs";
 
 const PROVIDERS = ["codex", "claude", "gemini"];
 const CODEX_DISABLED_FEATURES = ["apps", "plugins", "hooks", "shell_snapshot", "shell_snapshot_v2"];
@@ -555,6 +555,7 @@ async function invokeProvider(provider, project, repositoryRoot, contextFile, ti
   const deadline = Date.now() + timeoutMs;
   const configuration = [];
   let outerSandbox = null;
+  let runtimeSetupRetries = 0;
   let permissions;
   const samePolicy = (before, after) => before.policy.digest === after.policy.digest
     && before.effectiveDigest === after.effectiveDigest && before.requirementsDigest === after.requirementsDigest;
@@ -614,17 +615,33 @@ async function invokeProvider(provider, project, repositoryRoot, contextFile, ti
         // remain blocked until they can enforce and verify the same contract.
         if (process.platform !== "darwin") throw new Error("Codex read-only permission preflight is blocked: configured .rules files require a verified outer sandbox. The native macOS backend is currently supported; this platform has no verified backend. Keep the rules in place.");
         assertOuterTransport(permissions.transport, env);
-        outerSandbox = await createReviewSandbox({
-          project, repositoryRoot, codexHome: permissions.codexHome, evidenceDirectory: path.dirname(contextFile),
-          policyFiles: permissions.policy.files,
-          policyDirectories: [...new Set([...permissions.ruleDirectories, ...permissions.configurationFiles.map(file => path.dirname(file)), permissions.codexHome])],
-          env, deadline,
+        const prepared = await withStableRuntimeInstallation({ codexHome: permissions.codexHome, repositoryRoot, deadline }, async installationAnchor => {
+          let candidate;
+          try {
+            // Rebuild from the original environment/configuration each time;
+            // failed proxy, SQLite and log paths must never reach a retry.
+            candidate = await createReviewSandbox({
+              project, repositoryRoot, codexHome: permissions.codexHome, evidenceDirectory: path.dirname(contextFile),
+              policyFiles: permissions.policy.files,
+              policyDirectories: [...new Set([...permissions.ruleDirectories, ...permissions.configurationFiles.map(file => path.dirname(file)), permissions.codexHome])],
+              env, deadline, installationAnchor,
+            });
+            const contained = await inspectCodexPermissions(provider, project, candidate.env, [...configuration, ...candidate.configuration], deadline, candidate);
+            // Preserve the original policy baseline across both attempts, and
+            // reject policy changes before considering metadata recovery.
+            if (!samePolicy(permissions, contained)) throw new Error("Codex policies changed while establishing the outer review sandbox; rerun verification.");
+            candidate.assertRuntimeStateUnchanged();
+            if (Date.now() >= deadline) throw new Error("Reviewer timed out while establishing stable Codex installation metadata; review remains blocked.");
+            return candidate;
+          } catch (error) {
+            if (candidate) await candidate.close();
+            throw error;
+          }
         });
+        outerSandbox = prepared.value;
+        runtimeSetupRetries = prepared.retries;
         env = outerSandbox.env;
         configuration.push(...outerSandbox.configuration);
-        const contained = await inspectCodexPermissions(provider, project, env, configuration, deadline, outerSandbox);
-        outerSandbox.assertRuntimeStateUnchanged();
-        if (!samePolicy(permissions, contained)) throw new Error("Codex policies changed while establishing the outer review sandbox; rerun verification.");
       }
     }
     const remaining = deadline - Date.now();
@@ -646,7 +663,7 @@ async function invokeProvider(provider, project, repositoryRoot, contextFile, ti
         const current = await inspectCodexPermissions(provider, project, env, configuration, deadline, outerSandbox);
         outerSandbox.assertRuntimeStateUnchanged();
         if (!samePolicy(permissions, current)) throw new Error("Codex effective policy changed during review; the result cannot approve the task.");
-        provenance.outer_sandbox = outerSandbox.provenance;
+        provenance.outer_sandbox = { ...outerSandbox.provenance, installation_setup_retries: runtimeSetupRetries };
       }
     }
     return { report: parseOutput(provider.name, result.stdout), provenance };

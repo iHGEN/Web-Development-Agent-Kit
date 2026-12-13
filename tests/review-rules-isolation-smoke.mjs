@@ -171,6 +171,56 @@ try {
     }
     fs.rmSync(onlyUserPolicy);
     console.log("Native unsafe runtime ID guard before provider startup: PASS");
+
+    // A short, exclusively owned temporary root lets the parent verify cleanup
+    // of every failed attempt without granting the child an external audit log
+    // or colliding with unrelated tests' scratch directories.
+    const metadataTemporary = fs.mkdtempSync(path.join(fs.realpathSync.native("/tmp"), "wk-m-"));
+    fs.chmodSync(metadataTemporary, 0o700);
+    try {
+      fs.writeFileSync(onlyUserPolicy, allowRule);
+      const preserved = [path.join(providerHome, "config.toml"), path.join(project, ".codex/config.toml"), onlyUserPolicy];
+      const preservedBytes = preserved.map(file => fs.readFileSync(file));
+      for (const change of ["setup-once", "setup-always", "after-inference"]) {
+        verify();
+        const oldTimestamp = new Date(Date.UTC(2000, 0, 1));
+        fs.utimesSync(installationFile, oldTimestamp, oldTimestamp);
+        const before = fs.lstatSync(installationFile);
+        const result = review(change === "setup-once" ? 0 : 4, "outer-boundary", {
+          WEB_KIT_TEST_RUNTIME_METADATA_CHANGE: change,
+          TMPDIR: metadataTemporary, TMP: metadataTemporary, TEMP: metadataTemporary,
+        });
+        const after = fs.lstatSync(installationFile);
+        assert.notEqual(after.mtimeMs, before.mtimeMs, "The contained provider must actually exercise the metadata-change fixture.");
+        assert.equal(fs.readFileSync(installationFile, "utf8"), installationId,
+          "Setup must not start inference after retry exhaustion, and post-inference failure must not retry inference.");
+        for (const field of ["dev", "ino", "uid", "mode", "nlink", "size"]) assert.equal(after[field], before[field]);
+        assert.deepEqual(preserved.map(file => fs.readFileSync(file)), preservedBytes);
+        assert(!fs.existsSync(marker), "Metadata recovery must retain the real child-process write denial.");
+        assert.deepEqual(fs.readdirSync(metadataTemporary), [], "Every successful or rejected setup must clean its scratch, probe and evidence directories.");
+        if (change === "setup-once") {
+          assert.equal(result.verdict, "READY TO OPEN PR");
+          const artifact = JSON.parse(fs.readFileSync(path.join(project, result.report_path), "utf8"));
+          assert.equal(artifact.provenance.outer_sandbox.installation_setup_retries, 1,
+            "A one-off startup timestamp change must rebuild and verify the complete boundary exactly once.");
+          assert.equal(artifact.provenance.outer_sandbox.backend, "macos-seatbelt");
+          assert.match(artifact.report.summary, /matching allow-rule child.*real write was denied/);
+        } else {
+          assert.equal(result.verdict, "VERIFICATION BLOCKED");
+          assert.equal(readJob().quality.code_review.status, "BLOCKED");
+          assert.equal(result.report_path, undefined, "A discarded attempt cannot publish a review artifact.");
+          assert(result.reasons.some(reason => /installation_id changed.*Changed fields:.*(?:mtime_ms|ctime_ms)/i.test(reason)));
+          assert.equal(result.reasons.some(reason => /two setup attempts/i.test(reason)), change === "setup-always",
+            "Only startup metadata failures use the bounded setup retry; completed inference remains invalid.");
+        }
+      }
+    } finally {
+      fs.rmSync(onlyUserPolicy, { force: true });
+      fs.rmSync(metadataTemporary, { recursive: true, force: true });
+    }
+    console.log("Native runtime metadata recovery and post-inference rejection: PASS");
+  } else {
+    console.log("Native runtime metadata recovery and post-inference rejection: NOT RUN (requires macOS sandbox-exec).");
   }
   verify();
   assert.equal(review(0).verdict, "READY TO OPEN PR", "A failed protected attempt must not break a later legitimate no-rules run.");

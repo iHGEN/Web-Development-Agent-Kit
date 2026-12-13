@@ -19,6 +19,10 @@ const env = {
   WEB_KIT_STANDALONE_CODEX_BIN: mock,
   WEB_KIT_REVIEW_TEST_CAPTURE: probe,
 };
+// This suite owns a disposable fixture workflow, even when a verifier runs
+// the suite. Keep the production recursion guard and exercise it explicitly.
+delete env.WEB_KIT_SIMPLE_REVIEW_ACTIVE;
+delete env.WEB_KIT_REVIEW_PHASE;
 const run = (command, args, options = {}) => spawnSync(command, args, {
   cwd: options.cwd ?? project, env: { ...env, ...options.env }, encoding: "utf8",
   windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024,
@@ -87,6 +91,19 @@ try {
   assert.match(invoked.prompt, /Review ONLY the current staged, unstaged and relevant untracked changes/);
   assert.match(invoked.prompt, /authorization\/access control, injection, secrets/);
   assert.match(invoked.prompt, /security 25%, architecture 20%, correctness 20%/);
+  assert.match(invoked.prompt, /Assigned Web Kit worker phase: review/);
+  assert.match(invoked.prompt, /Do not start another changes-review, code-review, task-handoff review/);
+  assert.match(invoked.prompt, /For this source-review phase, do not run project code or tests, including regression fixtures/);
+  assert.doesNotMatch(invoked.prompt, /relevant regression tests may launch their own disposable review fixtures/);
+  unchanged(before);
+
+  const invocationBeforeNested = fs.readFileSync(probe);
+  const nestedReview = run(process.execPath, [command, "--request", "review these changes @autofix"], {
+    env: { WEB_KIT_SIMPLE_REVIEW_ACTIVE: "1", WEB_KIT_REVIEW_PHASE: "verify" },
+  });
+  assert.notEqual(nestedReview.status, 0, "An active worker must not recursively start another workflow.");
+  assert.match(nestedReview.stderr, /A fresh review cannot start another review/);
+  assert.deepEqual(fs.readFileSync(probe), invocationBeforeNested, "Recursive workflow rejection must happen before launching a provider.");
   unchanged(before);
 
   const throughCli = run(process.execPath, [path.join(repo, "bin", "web-kit-entry.js"), "review", "--project", project]);
@@ -116,6 +133,20 @@ try {
   assert.equal(explicitReviewOnly.status, 0, explicitReviewOnly.stderr);
   assert.match(explicitReviewOnly.stdout, /Changes review/);
   unchanged(before);
+
+  for (const request of [
+    "review these changes --auto-fix=false", "review these changes --auto-fix false",
+    "review these changes auto fix false",
+  ]) {
+    const originalReadOnly = run(process.execPath, [command, "--request", request, "--auto-fix=true"]);
+    assert.equal(originalReadOnly.status, 0, `Original read-only intent was lost: ${originalReadOnly.stderr}`);
+    assert.match(originalReadOnly.stdout, /Changes review/);
+    assert.doesNotMatch(originalReadOnly.stderr, /fresh Codex (?:fix|verify|re-review) session/);
+    const readOnlyInvocation = JSON.parse(fs.readFileSync(probe, "utf8"));
+    assert.match(readOnlyInvocation.prompt, /Assigned Web Kit worker phase: review\./);
+    assert.equal(readOnlyInvocation.args[readOnlyInvocation.args.indexOf("--sandbox") + 1], "read-only");
+    unchanged(before);
+  }
 
   const linger = run(process.execPath, [command], { env: { WEB_KIT_REVIEW_TEST_MODE: "linger" } });
   assert.equal(linger.status, 0, `Completed review should survive a lingering CLI: ${linger.stderr}`);

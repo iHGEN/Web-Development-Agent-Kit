@@ -112,7 +112,7 @@ LARGE / HIGH-RISK
   -> implementation -> specialist/final gates
 ```
 
-For any feature that will become a pull request, the **existing independent Code Review** runs in a fresh read-only provider process and challenges the implementation against the original requirements. It examines the full final diff, relevant failure cases, affected integrations and test evidence. Fix verified findings and re-review affected behavior before `READY TO OPEN PR`. Current unchanged evidence is reused; this adds no duplicate review stage. It applies to SMALL, MEDIUM and LARGE tasks and remains separate from later human PR review and CI/CD.
+For tracked implementation work outside the standalone changes-review route, any feature that will become a pull request uses the **existing independent Code Review** in a fresh read-only provider process to challenge the implementation against the original requirements. It examines the full final diff, relevant failure cases, affected integrations and test evidence. Fix verified findings and re-review affected behavior before `READY TO OPEN PR`. Current unchanged evidence is reused; this adds no duplicate review stage. It applies to SMALL, MEDIUM and LARGE tracked tasks and remains separate from later human PR review and CI/CD. The standalone autofix wrapper owns its own review, verification and publication flow, described below.
 
 After initial discovery, two consecutive planning/routing/prose-only cycles without concrete implementation/verification evidence trigger the anti-slop guard. Plan-required work keeps its required approval gate; plan-free/approved work is pushed back to implementation.
 
@@ -125,9 +125,37 @@ planning + routing + summaries: 10-20%
 
 This is a diagnostic target; required safety work is never skipped just to improve the ratio.
 
+## Open a PR when you request it
+
+An explicit **"open a PR"** or **"create the PR"** instruction takes precedence over Web Kit's workflow gates. It creates the PR without requiring another independent review, passing readiness report, fixing pass, test run, planning step or task registration. Unresolved findings remain open; their presence does not veto the user's request.
+
+```bash
+npx @ihgen/web-kit pr
+# Equivalent:
+npx @ihgen/web-kit open-pr
+# Optional target/title/description:
+npx @ihgen/web-kit pr --base main --title "Add requested feature" --body-file ./pr-description.md
+```
+
+The helper publishes the selected branch's existing commits and current nonignored changes. Dirty changes are committed in a separate checkout, preserving the original working files and staged index. It does not call Codex or require review/task state. PR creation reports the actual state without declaring the code approved, resolving findings or marking a tracked implementation task complete. A draft is used only when requested through `--draft`.
+
+If an earlier autofix retained the intended fixes in a separate checkout, select those actual files instead of the pre-fix original:
+
+```bash
+npx @ihgen/web-kit pr --project /path/to/installed/project --source /path/to/retained/checkout
+```
+
+Normal Git/GitHub authentication, the requested repository/branch, source preservation and remote permissions still apply. The helper never force-pushes or replaces the default branch. Review and readiness remain available assessments; an explicit creation request skips their Web Kit prerequisites. A conditional request such as "open only if checks pass" keeps that condition. Quoted examples, questions and negated instructions do not authorize publication.
+
+Update existing projects to install both the command and the managed routing instructions:
+
+```bash
+npx @ihgen/web-kit@1.8.0 update
+```
+
 ## Pre-PR professional review and unrelated-change protection
 
-At the beginning of PR-bound work, mark the existing job once so completion requires a current scope check and independently reviewed diff:
+At the beginning of tracked PR-bound implementation work outside the standalone changes-review route, mark the existing job once so completion requires a current scope check and independently reviewed diff:
 
 ```bash
 node .agent-core/bin/work-progress.mjs start \
@@ -200,7 +228,7 @@ No review task IDs, handoff folders, `request.json`, `ready.json`, stored `repor
 
 For a specific selection, use `node .agent-core/bin/changes-review.mjs --request 'review these files' --selection 'src/a.js and src/b.js'`. The separate strict `code-review --task-id ...` PR-readiness gate remains unchanged.
 
-If you explicitly want the tool to **fix verified findings and open a PR when genuinely ready**, say "review my changes, auto fix true", or run:
+If you explicitly want the tool to **fix verified findings and open a PR when genuinely ready**, say "review my changes auto fix true", or run:
 
 ```bash
 npx @ihgen/web-kit review --auto-fix=true
@@ -208,11 +236,17 @@ npx @ihgen/web-kit review --auto-fix=true
 
 The tag **`@autofix`** is an equivalent shortcut. In the **same Codex CLI chat**, type `review these changes` for an independent review, or `review these changes @autofix` to review, launch a fresh separate fixing session, run tests, re-review, and open a PR if ready. Your existing conversation remains in place; the reviewer/fixer processes get fresh context. You can also run `npx @ihgen/web-kit review @autofix` directly in a terminal. This is a chat shortcut, not an npm/Git release tag.
 
+An exact one-line shortcut forwarded as `--request 'review these changes @autofix'` also enables autofix if the caller omitted the separate CLI flag. Direct `review`/`check changes` instructions accept `@autofix`, `#autofix`, `auto fix true`, or `--auto-fix` in bare, `=true`, or spaced `true` form, with an optional `--no-pr` in the same boolean forms. Arbitrary prose, quoted examples, negations and multiline text never infer fix or publication authority. An explicit CLI `--auto-fix=false` or exact forwarded command such as `review these changes --auto-fix=false` keeps autofix disabled; the forwarded read-only command wins even if the caller adds a conflicting true flag. Direct `--auto-fix false` and `auto fix false` forms have the same protection. A direct request's `--no-pr` is preserved even when the caller supplies `--auto-fix=true`; a conflicting CLI `--no-pr=false` stops autofix before it starts.
+
+The standalone wrapper owns this entire flow. Do not register a task, launch the separate strict `code-review` runner, or add another readiness gate after the wrapper finishes. Assigned workers perform their phase without launching the workflow again. Explicit autofix authorizes its normal gated commit, push and PR creation; `--no-pr` keeps the result local. Existing tracked implementation jobs remain unchanged and cannot be completed using the shortcut's report.
+
 To **fix locally without opening a PR**, say `review these changes @autofix --no-pr`, or run `npx @ihgen/web-kit review @autofix --no-pr`. Verified fixes are applied to the original working files only after a clean fresh verification and re-review; the original staged index stays untouched. This mode needs no GitHub CLI, remote, commit, push, or PR.
 
 That starts a second fresh Codex session to fix only the current changes in an isolated temporary Git worktree, then stages the exact candidate Git tree and runs actual tests/checks **in a separate clean checkout of that tree**. Git-ignored files from the fixer are not copied; necessary generated artifacts must be reproduced during verification. Every validation command must explicitly enter this clean checkout in the same fail-fast shell invocation (`cd "<absolute-candidate-checkout>" && <test-or-check>`); commands with an unverified working directory cannot certify tests because Codex's command events do not reliably report cwd. For workspace tests, the verifier uses explicit package-manager workspace selectors from that root. It rejects masked or non-executing test commands (including `--help`, zero-pass and all-skipped runs), contradictory runner summaries and masked validation chains, requires runner-specific positive test counts, distinguishes harmless standalone `rg` no-match exits from actual validation failures, and detects changes to the verified source snapshot. Test evidence with inline environment assignments or opaque `env` wrappers is rejected because it may run a different script than the validated one; npm workspace-selecting or custom-script-shell `.npmrc` settings similarly block automatic publication until independently resolved. Native Bun test-runner pass/fail summaries are recognized, and `bun test` does not require a package script (unlike `bun run test`). New test files must be named after an original changed module; unrelated test edits are blocked. Codex's shell environment policy prevents provider API keys from reaching model-operated project commands, and the publication gate checks for provider-key patterns and uninspectable binaries. A fresh adversarial re-review of the same clean candidate follows. The candidate tree SHA must match the final committed tree. It retries up to three passes when needed. Git/GitHub CLI commands have a default 120-second timeout, configurable through `WEB_KIT_REVIEW_COMMAND_TIMEOUT_SECONDS=1..3600` (seconds); a timeout or abnormal termination blocks publication and preserves the isolated worktree. With the default PR mode, it commits, pushes and opens a GitHub PR **only** if required executed checks passed and the final independent review has no known blocking findings. Otherwise it stops, reports why, and retains the isolated worktree for recovery. The original index and working tree are never replaced **in PR mode**. PR creation requires the local `gh` CLI authenticated; no GitHub Actions workflow is manually dispatched. The previous strict `code-review` gate remains separate.
 
 The auto-PR publication gate accepts positive test evidence only from supported runner invocations or package-manager test scripts whose complete lifecycle has been checked **and contains at least one directly verified test runner**. An npm test alias that only invokes audit/lint/build scripts is supplementary verification, never proof that tests passed, even if it prints TAP/Jest-like counters. A standalone `node tests/file.mjs`, `make test`, Gradle task, or unverified browser-test wrapper is likewise insufficient. For Node's native `--test` runner, explicitly select its built-in TAP reporter (`--test-reporter=tap`). Node versions may default to the untrusted spec reporter. A custom reporter or the built-in `spec` reporter cannot certify PR readiness; `spec` forwards arbitrary test stdout verbatim. Node also counts an empty test file as one synthetic pass, so TAP evidence must contain at least one non-file registered test result. The publication gate normalizes underscore/hyphen flag aliases and accepts only a small set of non-executing Node test options; `--import`, `--require`/`-r`, executable loaders, output destinations and test-selection filters cannot certify passing tests because they could fabricate output or omit failures. Use a directly supported test runner such as `node --test`, Jest, Vitest, Playwright with its native human-readable summary, pytest, or Go's uncached test runner; custom wrappers need separate verification before publication. This conservative restriction does not prevent running those commands for development or manual CI/CD; it prevents them from being counted as automatic PR authorization.
+
+The fresh re-review and any next fixing pass receive a bounded diagnostic block containing the verifier's assessment, failed or rejected check commands, their actual output excerpts, and the reasons the evidence gate rejected them. Recognizable credentials are redacted from this block and its command summary; omitted diagnostics are counted. The wrapper omits the diagnostic block from the PR body. The verifier prompt explicitly requests Node's TAP reporter and registered tests, so it can produce the evidence the gate accepts. Failed tests, unsupported evidence and missing positive test counts still block publication; later passes must address their actual cause and pass fresh verification.
 
 ### Strict PR-readiness isolation
 
@@ -221,6 +255,8 @@ The following restrictions apply to the `code-review` provider process. Codex us
 Configured execution-rule files (`.rules`) require an additional verified OS sandbox because an `allow` rule can run a command outside Codex's own command sandbox. The runner preserves those files and their original configuration layers. On macOS, it automatically uses the system `/usr/bin/sandbox-exec` around the reviewer and repeats the effective-policy checks inside that boundary. Repository, review evidence and policy files remain read-only; a fresh private directory receives the reviewer's temporary database and logs. The review uses `--ephemeral`, and the real `HOME` and `CODEX_HOME` remain unchanged. A later policy change invalidates the review.
 
 Codex also opens its existing `CODEX_HOME/installation_id` with write access during startup. The sandbox permits data access to that exact existing runtime identity file only, after checking its UUID, owner, mode, single link, and separation from repository, evidence and policy files. A bounded scan rejects repository symlink aliases, including ignored paths. Its contents and file identity are checked again before and after review; persistent changes invalidate the result. This is an explicit operational metadata exception: it permits overwrites, while creation, deletion, replacement, permission changes and other home-directory writes remain denied. Equality checks do not prevent an intermediate change followed by restoration. The runner does not repair an invalid identifier to make review pass.
+
+If a stable read detects only an `installation_id` modification-time or change-time difference **during sandbox setup, before inference**, Web Kit discards that setup and retries it once automatically. Both attempts retain the first valid identifier's bytes, file identity, owner, permissions and link count, the original policy baseline, the selected Codex executable and the original review deadline. The retry recreates private scratch and the proxy, repeats the complete repository alias scan and native probe, and rechecks effective configuration. It does not ignore timestamps: changes still invalidate each attempt, and any integrity change after inference starts blocks the result. Content, identity, permission, link, policy or unsafe-read failures cannot trigger this retry. A successful artifact records `installation_setup_retries`; a persistent failure identifies changed field names without printing the identifier or configuration contents. For repeated metadata churn, stop concurrent Codex startup/update processes and retry with a single selected installation. Switching versions alone may leave the same shared `CODEX_HOME` in use.
 
 Before allowing inference with rules, the native probe must demonstrate readable source/policy evidence, denied writable opens and file creation, denied symlink/hardlink escapes, inherited child restrictions, and blocked host TCP/Unix-socket access. It also verifies the nondestructive writable open required for the existing runtime identifier. The same sandbox profile is then used for the provider. Its only network destination is a bounded CONNECT broker. The broker restricts CONNECT authorities to `api.openai.com`, `chatgpt.com` and `auth.openai.com` on port 443, validates public destination IPs and pins the selected address. It tunnels opaque TLS; it does not authenticate the encrypted request's hostname or enforce read-only remote API behavior. Custom model gateways and existing upstream proxies are not supported by this backend; they return `VERIFICATION BLOCKED` rather than silently changing transport policy. The runner records the verified outer boundary and runtime metadata exception in the review artifact.
 

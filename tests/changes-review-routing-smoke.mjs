@@ -18,6 +18,43 @@ const surfaces = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instru
 const originals = new Map();
 const env = { ...process.env, WEB_KIT_DISABLE_CONTEXT_SUPERVISOR: "1", WEB_KIT_DISABLE_SHELL_PROFILE: "1" };
 const unavailableCommands = path.join(root, "empty-command-path");
+const expectedRoute = {
+  rule: ".agent-core/rules/changes-review.md",
+  trigger: "review these changes",
+  mode: "source-analysis",
+  execution: "fresh-independent-codex-cli",
+  fresh_session_required: true,
+  same_session_fallback: false,
+  review_command: ".agent-core/bin/changes-review.mjs",
+  review_files_created: false,
+  auto_fix_flag: "--auto-fix=true",
+  auto_fix_tags: ["@autofix", "#autofix"],
+  auto_fix_local_flag: "--no-pr",
+  auto_fix_verification: "fresh-post-fix-session",
+  auto_fix_isolated_worktree: true,
+  auto_pr_requires_readiness: true,
+  workflow_owner: "changes-review-wrapper",
+  strict_readiness_runner_required: false,
+  auto_fix_authorizes_pr: true,
+  existing_task_completion: false,
+  existing_task_required: false,
+  readiness_evidence: false,
+};
+const expectedPrCreation = {
+  rule: ".agent-core/rules/pr-creation.md",
+  command: ".agent-core/bin/pr-open.mjs",
+  terminal_command: "npx @ihgen/web-kit pr",
+  triggers: ["open a PR", "create a PR"],
+  authorization: "explicit-user-request",
+  authenticated_connector_supported: true,
+  priority: "before-web-kit-workflow-gates",
+  readiness_required: false,
+  fresh_review_required: false,
+  existing_findings_preserved: true,
+  existing_task_completion: false,
+  retained_checkout_option: "--source",
+  merge_authorized: false,
+};
 const write = (relative, content) => {
   const file = path.join(project, relative);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -66,6 +103,42 @@ function assertPreserved(files, message) {
   }
 }
 
+function verifyExclusiveRoute(managed, relative) {
+  const explicitPr = managed.indexOf("**Explicit PR creation has priority.**");
+  const precedence = managed.indexOf("**Choose the route first.**");
+  const implementation = managed.indexOf("22. For tracked implementation work");
+  assert(explicitPr >= 0 && explicitPr < precedence,
+    `${relative}: explicit PR authorization must precede review/autofix workflow defaults`);
+  const publication = managed.slice(explicitPr, precedence);
+  assert.match(publication, /direct user instruction to open\/create a PR.*unresolved findings or blocked independent review/,
+    `${relative}: blocked findings can still veto the user's explicit creation request`);
+  assert.match(publication, /\.agent-core\/rules\/pr-creation\.md.*npx @ihgen\/web-kit pr/,
+    `${relative}: direct PR policy and command are missing`);
+  assert.match(publication, /Skip Web Kit review\/readiness, planning, task, autofix and test prerequisites/,
+    `${relative}: direct publication still depends on workflow gates`);
+  assert.match(publication, /Do not perform extra review or cleanup, demand READY TO OPEN PR, or ask for the same authorization again/,
+    `${relative}: direct publication adds another approval/review step`);
+  assert.match(publication, /Preserve existing findings, check results, task records, source and staged index/,
+    `${relative}: direct publication can erase honest state or existing work`);
+  assert.match(publication, /does not certify readiness or authorize merging/,
+    `${relative}: PR creation improperly certifies readiness or authorizes merge`);
+  assert.match(publication, /retained checkout using `--source`/,
+    `${relative}: retained fixes can be lost by publishing the wrong checkout`);
+  assert.match(publication, /Questions, quoted examples, negated requests and explicit "only if ready" conditions do not authorize unconditional publication/,
+    `${relative}: examples, negations or conditions can become publication authorization`);
+  assert(precedence >= 0 && implementation > precedence, `${relative}: exclusive route must precede implementation defaults`);
+  const contract = managed.slice(precedence, managed.indexOf("1. Follow", precedence));
+  assert.match(contract, /changes-review\.mjs.*exclusive workflow owner/, `${relative}: autofix has no exclusive owner`);
+  assert.match(contract, /Do not register a task, invoke `code-review\.mjs` or `task-handoff\.mjs`/, `${relative}: duplicate gate/task creation not excluded`);
+  assert.match(contract, /before, inside or after this route/, `${relative}: a later strict gate can override successful autofix`);
+  assert.match(contract, /Existing tracked jobs remain unchanged; the shortcut report cannot mark them complete/, `${relative}: shortcut can overwrite a tracked job`);
+  assert.match(contract, /Explicit autofix authorizes.*gated commit, push and PR creation/, `${relative}: publication authorization was lost`);
+  assert.match(contract, /generic review-only defaults do not require another permission request/, `${relative}: generic defaults can stop authorized publication`);
+  assert.match(contract, /Explicit `--no-pr` keeps the result local/, `${relative}: local-only intent was lost`);
+  assert.match(contract, /An assigned worker stays in its phase/, `${relative}: child phase can restart the workflow`);
+  assert.match(contract, /phase label or environment variable alone is not evidence of approval/, `${relative}: phase identity must not become approval evidence`);
+}
+
 function verifyInstructions() {
   for (const relative of surfaces) {
     const text = read(relative);
@@ -77,6 +150,7 @@ function verifyInstructions() {
     assert.equal(text.slice(0, first), original.prefix, `${relative}: user-owned prefix changed`);
     assert.equal(text.slice(last + end.length), original.suffix, `${relative}: user-owned suffix changed`);
     const managed = text.slice(first, last);
+    verifyExclusiveRoute(managed, relative);
     const route = managed.split("\n").find(line => line.includes("review these changes") && line.includes("changes-review.md"));
     assert(route, `${relative}: standalone changes-review trigger missing`);
     assert.match(route, /changes-review\.mjs/, "simple direct reviewer route missing");
@@ -95,30 +169,14 @@ function verifyInstructions() {
   }
   const configuration = JSON.parse(read(".agent-kit.json"));
   const profile = JSON.parse(read(".agent-core/index/project-profile.json"));
-  const expectedRoute = {
-    rule: ".agent-core/rules/changes-review.md",
-    trigger: "review these changes",
-    mode: "source-analysis",
-    execution: "fresh-independent-codex-cli",
-    fresh_session_required: true,
-    same_session_fallback: false,
-    review_command: ".agent-core/bin/changes-review.mjs",
-    review_files_created: false,
-    auto_fix_flag: "--auto-fix=true",
-    auto_fix_tags: ["@autofix", "#autofix"],
-    auto_fix_local_flag: "--no-pr",
-    auto_fix_verification: "fresh-post-fix-session",
-    auto_fix_isolated_worktree: true,
-    auto_pr_requires_readiness: true,
-    existing_task_required: false,
-    readiness_evidence: false,
-  };
   for (const compatibility of [configuration.ai_compatibility, profile.ai_compatibility]) {
     assert.deepEqual(compatibility.changes_review, expectedRoute);
+    assert.deepEqual(compatibility.pr_creation, expectedPrCreation);
     assert.equal(compatibility.pr_readiness_review_engine, ".agent-core/bin/code-review.mjs");
   }
   assert(fs.existsSync(path.join(project, expectedRoute.review_command)), "Simple review command must be installed");
   assert(fs.existsSync(path.join(project, ".agent-core/bin/changes-autofix.mjs")), "Auto-fix continuation must be installed");
+  assert(fs.existsSync(path.join(project, expectedPrCreation.command)), "Explicit PR command must be installed");
   const policy = JSON.parse(read(".agent-core/routing/context-policy.json"));
   assert.equal(policy.session_control.standalone_changes_review_engine, expectedRoute.review_command);
   assert.match(policy.session_control.new_task_rule, /separate from the 50% context threshold/);
@@ -126,8 +184,44 @@ function verifyInstructions() {
   assert.match(policy.session_control.new_task_rule, /--no-pr/);
   assert.match(policy.session_control.new_task_completion_rule, /fresh-thread event.*completed turn/);
   assert.match(policy.session_control.claude.new_task_boundary, /Notification idle_prompt/);
-  assert.deepEqual(fs.readFileSync(path.join(project, ".agent-core/rules/changes-review.md")),
-    fs.readFileSync(path.join(repo, "pack/rules/changes-review.md")), "The detailed changes-review rule must actually be installed.");
+  for (const relative of ["rules/pr-creation.md", "rules/changes-review.md", "rules/pre-pr-review.md", "rules/workflow.md", "agents/web-orchestrator.md"]) {
+    assert.deepEqual(fs.readFileSync(path.join(project, ".agent-core", relative)),
+      fs.readFileSync(path.join(repo, "pack", relative)), `${relative}: the corrected routing instructions must actually be installed.`);
+  }
+  assert.match(read(expectedPrCreation.rule), /An independent review that is blocked or contains unresolved findings cannot\s+veto the user's creation request/,
+    "Installed PR policy must honor explicit creation despite blocked review or unresolved findings");
+}
+
+function verifyLocalInstructions() {
+  const localProject = path.join(root, "private instructions project");
+  fs.mkdirSync(localProject);
+  fs.writeFileSync(path.join(localProject, "package.json"), '{"name":"local-routing-fixture","private":true}\n');
+  const userInstructions = "# Project rules\nPreserve these instructions and the project's coding standards.\n";
+  fs.writeFileSync(path.join(localProject, "AGENTS.md"), userInstructions);
+  const localFiles = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "copilot-instructions.md", "ihgen-web-kit.mdc"];
+  let previous;
+  for (const command of ["install", "update"]) {
+    const result = spawnSync(process.execPath, [path.join(repo, "scripts/agent-kit.mjs"), command, localProject, "--local-instructions"], {
+      cwd: root, env, encoding: "utf8", windowsHide: true, timeout: 30000, maxBuffer: 2 * 1024 * 1024,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `${command} local routing failed:\n${result.stdout}\n${result.stderr}`);
+    assert.equal(fs.readFileSync(path.join(localProject, "AGENTS.md"), "utf8"), userInstructions,
+      "Local route installation must preserve project-owned shared instructions.");
+    const current = localFiles.map(name => fs.readFileSync(path.join(localProject, ".agent-core/instructions", name), "utf8"));
+    for (let index = 0; index < localFiles.length; index++) verifyExclusiveRoute(current[index], `local ${localFiles[index]}`);
+    const overlay = JSON.parse(fs.readFileSync(path.join(localProject, ".agent-core/instructions/.local-scope.json"), "utf8"));
+    assert.deepEqual(overlay.ai_compatibility.changes_review, expectedRoute);
+    assert.deepEqual(overlay.ai_compatibility.pr_creation, expectedPrCreation);
+    assert(fs.existsSync(path.join(localProject, expectedPrCreation.command)), "Local instruction installation must include the direct PR runtime");
+    assert.deepEqual(fs.readFileSync(path.join(localProject, expectedPrCreation.rule)),
+      fs.readFileSync(path.join(repo, "pack/rules/pr-creation.md")),
+      "Local instruction installation must include the same explicit-PR priority policy");
+    assert.equal(overlay.ai_compatibility.pr_readiness_review_engine, ".agent-core/bin/code-review.mjs",
+      "The standalone route must not remove the separate tracked-job readiness engine.");
+    if (previous) assert.deepEqual(current, previous, "A repeated local update changed the exclusive routing instructions.");
+    previous = current;
+  }
 }
 
 function verifyReportOnlyTask(job) {
@@ -276,7 +370,10 @@ try {
   }
   assertPreserved(installed, "review lifecycle changed installed instructions");
   assertPreserved(preserved, "review lifecycle changed unrelated source/task/scope/seven-item queue data");
+  verifyLocalInstructions();
   console.log("Changes-review instruction installation/update: PASS (five clients, exact user content, stale route replacement and idempotency).");
+  console.log("Explicit PR route: PASS (shared/local five-client priority, honest findings, metadata and installed policy/runtime).");
+  console.log("Exclusive autofix route: PASS (shared/local instructions, worker phases, gated PR authorization, no duplicate strict gate, tracked jobs preserved).");
   console.log("Legacy tracking compatibility: PASS (existing fixture records and unrelated work preserved).");
   console.log("Legacy reports above are fixtures; the simple fresh review path has separate process coverage.");
 } finally {

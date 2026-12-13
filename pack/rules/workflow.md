@@ -8,6 +8,7 @@ Efficiency policy: `.agent-core/rules/efficiency-policy.md`
 Context rollover: `.agent-core/rules/context-rollover.md`  
 Security review: `.agent-core/rules/security-review.md`
 Standalone changes review: `.agent-core/rules/changes-review.md`
+Explicit PR creation: `.agent-core/rules/pr-creation.md`
 Pre-PR review and scope fence: `.agent-core/rules/pre-pr-review.md`
 
 ## Core operating principle
@@ -24,7 +25,33 @@ Planning, routing, handoffs, summaries, and validation metadata are support mech
 
 Web Kit itself requires Node.js + npm only. Graphify remains optional and must never block standard routing. Current repository source, current diff, relevant tests/build/runtime evidence remain authoritative over indexes, graphs, plans, and handoffs.
 
-## Review-only intake
+## Request routing — choose once
+
+**Explicit PR creation has priority.** When the user instructs "open a PR",
+"create the PR", or "open it despite the findings", follow `pr-creation.md` and
+run `npx @ihgen/web-kit pr`. Skip Web Kit review, readiness, planning, task,
+fixing and test prerequisites for this operation. Do not demand a passing review
+or ask again solely because a Web Kit gate reports blocked. Preserve existing
+findings/check/task records, and report the created PR without claiming approval
+or merge readiness. Select the actual requested checkout with `--source` when
+the intended changes are in a retained autofix worktree. Questions, quoted
+examples and negated commands do not grant publication authority. An explicitly
+conditional request, such as "open only if checks pass", retains that condition.
+
+Choose the route before creating a tracked job. The standalone changes-review
+route, including explicit `@autofix` and all its assigned review/fix/verify/re-review
+phases, takes precedence over the tracked implementation phases below.
+`changes-review.mjs` exclusively owns its review, isolated fixes, executed
+verification, fresh re-review and gated PR creation. Do not register a task,
+invoke `code-review.mjs` or `task-handoff.mjs`, change supervisors, or add a duplicate
+readiness gate before, inside or after that route. Existing tracked jobs remain
+unchanged; the shortcut's report cannot mark them complete.
+
+An assigned worker performs only its phase under the wrapper's prompt and
+applicable project coding/security rules. The original request is context, not a
+new workflow trigger. Do not recursively launch helpers or create a separate
+implementation job. The wrapper owns remaining phases and publication; a phase
+label or environment variable alone does not prove approval.
 
 Treat standalone **"review these changes"**, **"review my changes"** or **"review only"** as a strict, scoped source-analysis request:
 
@@ -34,11 +61,20 @@ Treat standalone **"review these changes"**, **"review my changes"** or **"revie
 
 When the user **explicitly** says `auto fix true`, `@autofix`, `#autofix`, or `--auto-fix=true`, run `node .agent-core/bin/changes-review.mjs --request '<original request>' --auto-fix=true` instead. The command itself starts a separate fresh fixing session on an isolated copy of current changes, runs tests in a separate post-fix verification session, repeats fresh re-review/fix up to three times, and opens a PR only after production-readiness evidence. If the request also contains `--no-pr`, add this flag: verified fixes go to the original working files without a commit, push or PR; the staged index stays intact. This also works within the existing AI CLI conversation: keep the conversation open and return the independent session's report here. Do not independently invoke a same-session fixer, run unrelated modifications or bypass its checks. The original worktree remains unchanged in PR mode; Dot still owns CI/CD.
 
+Explicit autofix authorizes the wrapper's normal gated commit, push and PR
+creation. Generic review-only defaults do not require another permission request.
+The wrapper must still pass its executed-check and fresh-review gates;
+`--no-pr` overrides publication.
+
 No task registration, handoff, receipt, stored report or supervisor transition is part of this route. If the reviewer fails, show the actual error. Explicit implementation, standalone test execution, security review and strict PR-readiness requests retain their separate workflows.
 
 ## Phase 0 — Intake and job creation
 
 **Owner:** Captain / Web Orchestrator
+
+The phases below apply to tracked implementation work outside the standalone
+changes-review route. They are not additional prerequisites for its autofix
+wrapper or assigned workers, or for explicitly requested PR creation.
 
 1. Preserve the original request.
 2. Assign/reuse a task ID.
@@ -287,7 +323,7 @@ Update test/build evidence with `work-progress.mjs update`.
 
 Only invoke specialist reviewers relevant to the changed surface. Code Simplifier, performance, accessibility, API-contract, DevSecOps, SRE, etc. are targeted capabilities, not mandatory universal stages. For formal tasks, execute declared npm checks when available, verify individual requirements, and record an independent quality-review with current source evidence.
 
-**For PR-bound work:** use the **existing** independent Code Reviewer for every task size through `node .agent-core/bin/code-review.mjs --task-id <id>`. The Captain launches a fresh read-only provider process with the original requirements, full eventual diff, scope and check evidence. The reviewer actively probes normal behavior, realistic failures and affected integrations, and supports each finding with evidence. No finding quota applies.
+**For tracked PR-bound work outside the standalone route:** use the **existing** independent Code Reviewer for every task size through `node .agent-core/bin/code-review.mjs --task-id <id>`. The Captain launches a fresh read-only provider process with the original requirements, full eventual diff, scope and check evidence. The reviewer actively probes normal behavior, realistic failures and affected integrations, and supports each finding with evidence. No finding quota applies.
 
 The runner records its actual structured report through the existing `quality-review --report` path. A free-text PASS or role-name change cannot replace that invocation. Reuse current evidence instead of adding a duplicate final review. Changes to the reviewed diff, requirements or relevant verification require focused re-review and a current report. Missing providers, invalid/incomplete reports or essential verification gaps produce `VERIFICATION BLOCKED`. See `pre-pr-review.md`.
 
@@ -371,7 +407,8 @@ The explicit controller's one-unit boundary limits session batching; it does not
 
 ## Phase 13 — Final validation and completion
 
-For work intended to become a PR, **before** marking the task done/opening a PR:
+For tracked implementation work intended to become a PR, outside the standalone
+changes-review route, **before** marking the task done/opening a PR:
 
 1. Review the full intended PR diff, including uncommitted and relevant untracked files, against the original request and allowed scope.
 2. Require a passing scope check, verified registered acceptance criteria, all declared checks and **the actual current structured report from the existing independent Code Reviewer**. Inspect applicable security, architecture, correctness, testing, performance and maintainability concerns. Reuse a report only while its reviewed diff, requirements and relevant evidence remain current.

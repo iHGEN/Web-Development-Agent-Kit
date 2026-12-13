@@ -148,6 +148,25 @@ function runtimeSnapshot(file, record) {
   };
 }
 
+const INSTALLATION_TIMESTAMPS = new Set(["mtime_ms", "ctime_ms"]);
+
+class RuntimeInstallationChangedError extends Error {
+  constructor(changedFields = []) {
+    const detail = changedFields.length ? ` Changed fields: ${changedFields.join(", ")}.`
+      : " The runtime file could not be read as a stable bounded record.";
+    super("Codex operational installation_id changed during review; the result cannot approve the task." + detail);
+    this.code = "CODEX_RUNTIME_INSTALLATION_CHANGED";
+    this.changedFields = Object.freeze([...changedFields]);
+    this.metadataOnly = changedFields.length > 0 && changedFields.every(key => INSTALLATION_TIMESTAMPS.has(key));
+  }
+}
+
+function assertInstallationSnapshot(expected, current, allowTimestampChange = false) {
+  const changed = Object.keys(current).filter(key => current[key] !== expected[key]
+    && !(allowTimestampChange && INSTALLATION_TIMESTAMPS.has(key)));
+  if (changed.length) throw new RuntimeInstallationChangedError(changed);
+}
+
 export function checkExistingInstallationId({ codexHome, repositoryRoot }) {
   const home = policyDirectory(codexHome).intended;
   const repository = realDirectory(repositoryRoot, "repository");
@@ -171,6 +190,39 @@ export function checkExistingInstallationId({ codexHome, repositoryRoot }) {
     throw new Error("Codex outer sandbox requires an existing valid installation_id: a regular, singly linked file owned by the current user with mode 0644. Initialize Codex normally before retrying; the reviewer will not create or repair this runtime identifier.");
   }
   return Object.freeze({ exists: true, path: file, snapshot: Object.freeze(runtimeSnapshot(file, record)) });
+}
+
+// Retry setup only, never inference or validation of a completed review. Each
+// attempt must construct and verify a fresh boundary and dispose of failures.
+// Keep the first valid identity across attempts; only a new timestamp baseline
+// is permitted, and every check inside the accepted attempt remains strict.
+export async function withStableRuntimeInstallation({ codexHome, repositoryRoot, deadline }, prepare) {
+  const remaining = () => {
+    if (!Number.isSafeInteger(deadline) || deadline <= Date.now()) {
+      throw new Error("Reviewer timed out while establishing stable Codex installation metadata; review remains blocked.");
+    }
+  };
+  const inspect = () => {
+    const existing = checkExistingInstallationId({ codexHome, repositoryRoot });
+    if (!existing.exists) throw new Error("Codex outer sandbox requires an existing installation_id. Initialize Codex normally before retrying; the reviewer will not create this runtime identifier.");
+    return existing.snapshot;
+  };
+  remaining();
+  const anchor = inspect();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    remaining();
+    assertInstallationSnapshot(anchor, inspect(), true);
+    try {
+      const value = await prepare(anchor);
+      return { value, retries: attempt };
+    } catch (error) {
+      if (!(error instanceof RuntimeInstallationChangedError) || !error.metadataOnly) throw error;
+      if (attempt === 1) {
+        error.message += " Installation metadata did not stabilize after two setup attempts. Stop concurrent Codex startup or update processes and retry; the integrity checks remain enabled.";
+        throw error;
+      }
+    }
+  }
 }
 
 function assertNoRepositoryAlias(repository, installationId, reviewDeadline) {
@@ -244,7 +296,7 @@ function assertNoRepositoryAlias(repository, installationId, reviewDeadline) {
   }
 }
 
-export function captureRuntimeInstallation({ codexHome, repositoryRoot, evidenceDirectory, policyFiles, deadline = null }) {
+export function captureRuntimeInstallation({ codexHome, repositoryRoot, evidenceDirectory, policyFiles, deadline = null, installationAnchor = null }) {
   const repository = realDirectory(repositoryRoot, "repository");
   const evidence = realDirectory(evidenceDirectory, "review evidence");
   const existing = checkExistingInstallationId({ codexHome, repositoryRoot: repository });
@@ -255,6 +307,7 @@ export function captureRuntimeInstallation({ codexHome, repositoryRoot, evidence
   }
   const file = existing.path;
   const snapshot = existing.snapshot;
+  if (installationAnchor !== null) assertInstallationSnapshot(installationAnchor, snapshot, true);
   const scanDeadline = deadline ?? Date.now() + DEFAULT_REPOSITORY_SCAN_TIMEOUT_MS;
   if (within(file, evidence)) throw new Error("Codex installation_id must be outside the review evidence.");
   for (const policyFile of policyFiles) {
@@ -267,17 +320,15 @@ export function captureRuntimeInstallation({ codexHome, repositoryRoot, evidence
     }
   }
   // Codex opens this existing UUID read/write/create even for ephemeral runs:
-  // https://github.com/openai/codex/blob/main/codex-rs/core/src/installation_id.rs
+  // https://github.com/openai/codex/blob/main/codex-rs/runtime-agent-instance/src/installation_id.rs
   // Only its exact data permission is granted; creation, rename, unlink and
   // permission changes remain denied. The exception is operational metadata,
   // never repository/configuration/rules access.
   const assertInstallationUnchanged = () => {
     let current;
     try { current = runtimeSnapshot(file, readBoundedRecord(file, 256)); }
-    catch { throw new Error("Codex operational installation_id changed during review; the result cannot approve the task."); }
-    if (Object.keys(snapshot).some(key => current[key] !== snapshot[key])) {
-      throw new Error("Codex operational installation_id changed during review; the result cannot approve the task.");
-    }
+    catch { throw new RuntimeInstallationChangedError(); }
+    assertInstallationSnapshot(snapshot, current);
   };
   const assertUnchanged = () => {
     assertInstallationUnchanged();
@@ -425,7 +476,7 @@ function runProbe(spec, env, cwd, deadline) {
   });
 }
 
-export async function createReviewSandbox({ project, repositoryRoot, codexHome, evidenceDirectory, policyFiles, policyDirectories, env, deadline }) {
+export async function createReviewSandbox({ project, repositoryRoot, codexHome, evidenceDirectory, policyFiles, policyDirectories, env, deadline, installationAnchor = null }) {
   if (process.platform !== "darwin") {
     throw new Error("Codex configured .rules files require a verified outer sandbox. The native macOS backend is currently supported; this platform remains blocked.");
   }
@@ -446,7 +497,7 @@ export async function createReviewSandbox({ project, repositoryRoot, codexHome, 
   if (!within(workingDirectory, repository)) throw new Error("Outer sandbox project is outside the reviewed repository.");
   if (!Array.isArray(policyDirectories) || policyDirectories.length > MAX_FILES
       || !Array.isArray(policyFiles) || !policyFiles.length) throw new Error("Outer sandbox requires the configured policy inventory.");
-  const runtimeState = captureRuntimeInstallation({ codexHome: home, repositoryRoot: repository, evidenceDirectory: evidence, policyFiles, deadline });
+  const runtimeState = captureRuntimeInstallation({ codexHome: home, repositoryRoot: repository, evidenceDirectory: evidence, policyFiles, deadline, installationAnchor });
   const policyLocations = policyDirectories.map(policyDirectory);
   const protectedRoots = [...new Set([repository, home, evidence, ...policyLocations.map(item => item.intended)])];
   const directories = [...new Set([repository, home, evidence, ...policyLocations.map(item => item.probe)])];
@@ -543,8 +594,8 @@ export async function createReviewSandbox({ project, repositoryRoot, codexHome, 
     fs.writeFileSync(manifestPath, JSON.stringify(manifest), { mode: 0o600, flag: "wx" });
     checking = true;
     const report = await runProbe(wrap({ command: process.execPath, args: [PROBE, manifestPath] }), childEnv, workingDirectory, deadline);
-    assertReviewSandboxProbe(report, { nonce, files: readFiles.length, directories: probeDirectories.length });
-    runtimeState.assertUnchanged();
+    // Parent-side observations and protected-file evidence independently veto
+    // recovery, even if the child also reports runtime timestamp drift.
     if (unexpectedTcp || unexpectedUnix) throw new Error("Codex outer sandbox failed to isolate host transport services.");
     let recheckedBytes = 0;
     for (const file of readFiles) {
@@ -552,6 +603,20 @@ export async function createReviewSandbox({ project, repositoryRoot, codexHome, 
       recheckedBytes += bytes.length;
       if (crypto.createHash("sha256").update(bytes).digest("hex") !== file.sha256) throw new Error("Protected files changed during outer sandbox verification.");
     }
+    const expectedProbe = { nonce, files: readFiles.length, directories: probeDirectories.length };
+    try { assertReviewSandboxProbe(report, expectedProbe); }
+    catch (error) {
+      // A timestamp race can invalidate only the runtime-open proof. Recover
+      // only if every other native assertion is valid and a separate strict
+      // read proves timestamp-only drift. An unchanged ID with a denied open,
+      // malformed evidence or any failed protection remains a hard failure.
+      if (report?.runtime_state_open === false) {
+        assertReviewSandboxProbe({ ...report, runtime_state_open: true }, expectedProbe);
+        runtimeState.assertUnchanged();
+      }
+      throw error;
+    }
+    runtimeState.assertUnchanged();
     await Promise.all([stopServer(tcp), stopServer(unix)]);
     const provenance = Object.freeze({
       backend: "macos-seatbelt", schema_version: 1, verified: true,
