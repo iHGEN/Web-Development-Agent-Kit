@@ -98,6 +98,25 @@ existing plan revalidation. Completion checkbox changes alone are progress
 metadata. They cannot make tests pass, approve a review or mark a requirement
 verified. Existing findings and check history remain available.
 
+Record execution evidence in the existing Web Kit task record rather than adding
+run results to `tasks.md`. For example, if the plan selects the project's existing
+`test` npm script:
+
+```bash
+node .agent-core/bin/work-progress.mjs check-run --task-id TASK-042 --script test
+```
+
+That command executes the check and records its actual outcome. Registered
+non-npm checks use `--check <check-id>` instead. Record acceptance evidence and
+result links through `requirement-verify` after the corresponding checks establish
+the criterion; task checkboxes alone cannot establish verification. These records
+allow the normal IMPLEMENTING-to-TESTING transition without changing the approved
+plan. During execution, only completion checkboxes change in `tasks.md`.
+
+The same evidence destination applies to task files made from older templates
+whose Evidence section requested result links. Keep their approved text intact
+and record new results through Web Kit; no task-format rewrite is needed.
+
 Clarify material changes during PLANNING and reattach them using the same stable
 REQ IDs. Existing requirements are not silently removed. DONE jobs require the
 normal explicit reopen operation. The existing independent validators remain

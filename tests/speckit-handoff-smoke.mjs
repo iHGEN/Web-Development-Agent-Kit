@@ -142,6 +142,65 @@ test("repeated attachment and checkbox-only progress preserve evidence without c
   assert.match(fail("update", "--task-id", "ROUNDTRIP", "--status", "DONE", "--final-validation", "PASS"), /Quality gate blocked DONE/);
 });
 
+test("the task template records execution evidence without changing approved planning inputs", () => {
+  const id = "EXECUTION-EVIDENCE";
+  const template = fs.readFileSync(path.join(repo, "pack", "integrations", "spec-kit", "preset", "templates", "tasks-template.md"), "utf8");
+  const tasks = template.replaceAll("[task-id]", id).replaceAll("[check-script]", "test")
+    .replace("[feature title]", "Existing fixture behavior")
+    .replace("[Coherent change and exact affected paths]", "Preserve the output in feature.mjs")
+    .replace("[Meaningful verification and expected evidence]", "Execute acceptance.test.mjs and record its result")
+    .replace("[Order constraints and genuinely independent work that can run in parallel.]", "T002 follows T001.");
+  const example = tasks.match(/^node \.agent-core\/bin\/work-progress\.mjs check-run .+$/m)?.[0];
+  assert.ok(example, "The shipped template must direct results into Web Kit's executed-check records");
+  const [executable, helper, ...checkArgs] = example.split(/\s+/);
+  assert.equal(executable, "node");
+
+  start(id);
+  const f = feature(id, "execution-evidence", { complete: true });
+  const taskFile = path.join(f.root, "tasks.md");
+  fs.writeFileSync(taskFile, tasks);
+  attach(id, f);
+  approve(id);
+  run("update", "--task-id", id, "--status", "IMPLEMENTING");
+  const approved = job(id);
+
+  // Execute the example authored into the actual template, including its real
+  // npm subprocess. Evidence belongs to this job, not to the task-plan prose.
+  const checked = JSON.parse(passed(execute(path.join(project, helper), checkArgs)).stdout);
+  assert.equal(checked.status, "PASS");
+  assert.equal(checked.exit_code, 0);
+  assert.match(checked.output_tail, /node --test acceptance\.test\.mjs/);
+  assert.equal(job(id).quality.requirements[0].verification.status, "PENDING");
+  run("requirement-verify", "--task-id", id, "--id", "REQ-001", "--result", "PASS", "--check-script", "test",
+    "--evidence", "T002: the executed acceptance.test.mjs assertion verifies feature.mjs output");
+  assert.equal(fs.readFileSync(taskFile, "utf8"), tasks, "Recording results must not rewrite the approved task document");
+  const completed = tasks.replaceAll("[ ]", "[x]");
+  fs.writeFileSync(taskFile, completed);
+  run("update", "--task-id", id, "--status", "TESTING");
+  const state = job(id);
+  assert.equal(state.status, "TESTING");
+  assert.deepEqual(state.plan.validator, approved.plan.validator);
+  assert.deepEqual(state.quality.spec.validator, approved.quality.spec.validator);
+  assert.equal(state.quality.checks.length, 1);
+  assert.equal(state.quality.checks[0].status, "PASS");
+  assert.equal(state.quality.requirements[0].verification.check_script, "test");
+  assert.equal(state.quality.code_review.status, "PENDING");
+  assert.ok(state.evidence.items.some(item => item.kind === "executed-check" && item.value === "test: PASS"));
+  assert.equal(attach(id, f).changed, false);
+
+  // Execution recording must not weaken the digest for instructions or order.
+  const before = jobBytes(id);
+  for (const changed of [
+    completed.replace("Preserve the output in feature.mjs", "Replace feature.mjs with a different behavior"),
+    completed.replace("T002 follows T001.", "T001 follows T002."),
+  ]) {
+    fs.writeFileSync(taskFile, changed);
+    assert.match(fail("update", "--task-id", id, "--status", "REVIEWING"), /planning artifacts changed/);
+    assert.equal(jobBytes(id), before);
+  }
+  fs.writeFileSync(taskFile, completed);
+});
+
 test("same-path plan and task edits invalidate approval and require explicit planning reattachment", () => {
   const f = { relative: "specs/roundtrip", root: path.join(project, "specs", "roundtrip") };
   const before = jobBytes("ROUNDTRIP");

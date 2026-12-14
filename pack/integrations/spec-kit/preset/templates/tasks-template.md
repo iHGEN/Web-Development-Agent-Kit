@@ -17,7 +17,18 @@ checks needed for the changed behavior and applicable project requirements.
 
 [Order constraints and genuinely independent work that can run in parallel.]
 
-## Evidence
+## Execution evidence
 
-[Link actual results as work progresses. A checked task records work performed;
-only Web Kit's requirement verification and review evidence establish approval.]
+Record check results in the existing Web Kit task record. Select the actual
+existing npm script while authoring this plan:
+
+```bash
+node .agent-core/bin/work-progress.mjs check-run --task-id [task-id] --script [check-script]
+```
+
+For a registered non-npm check, use `--check <check-id>` instead of `--script`.
+Record requirement verification and result links through Web Kit's existing
+evidence commands after inspecting the actual results. Do not append execution
+logs or result links to this document. During execution, update only the task
+completion checkboxes; changes to instructions or dependencies require plan
+reattachment and validation. A checked task alone cannot certify tests or review.

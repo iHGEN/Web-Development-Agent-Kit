@@ -27,6 +27,10 @@ $ARGUMENTS
    consequential missing information under the existing workflow and reuse
    authorization already supplied. Never mark an unchecked item complete merely
    to remove a warning.
-5. Update the same `tasks.md` as work is performed. Record actual verification in
-   Web Kit's requirement/check records; task ticks do not certify tests or code
-   review. Dot retains CI/CD ownership. Do not dispatch GitHub Actions.
+5. Update only completion checkboxes in `tasks.md` as work is performed. Run
+   checks with `work-progress.mjs check-run` and record actual verification and
+   result links in Web Kit's requirement/check records. Use those records even
+   when an older task template asks to append evidence to `tasks.md`; do not
+   rewrite an approved task document just to update its format. Task instructions
+   and dependencies remain approved planning inputs. Task ticks do not certify
+   tests or code review. Dot retains CI/CD ownership. Do not dispatch GitHub Actions.

@@ -14,6 +14,7 @@ export const SPEC_KIT_STATE = ".agent-core/state/speckit.json";
 export const PRESET_MARKER = "<!-- WEB-KIT:SPEC-KIT:PRESET:1 -->";
 const PRESET_ID = "web-kit";
 const PRESET_VERSION = "1.0.0";
+const OWNERSHIP_FORMAT = "text-lf-git-mode-v1";
 const COMMANDS = ["constitution", "specify", "clarify", "plan", "tasks", "analyze", "checklist", "implement", "converge"];
 const INTEGRATIONS = new Set(["codex", "claude"]);
 const SEEDS = [".specify/memory/constitution.md", ".specify/memory/.constitution-template.json"];
@@ -86,6 +87,40 @@ function snapshot(root, relative) {
   } finally { fs.closeSync(fd); }
 }
 
+// Git checkouts may change text line endings and non-executable permission
+// bits. Normalize only these persistent ownership properties, never snapshots
+// used to detect concurrent writes or to restore exact bytes during rollback.
+function textWithLfEndings(content) {
+  if (content.includes(0)) return null;
+  const text = content.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(content)) return null;
+  return text.replace(/\r\n/g, "\n");
+}
+
+const gitMode = mode => mode & 0o100 ? 0o755 : 0o644;
+function ownedFingerprint(value, previous) {
+  const text = textWithLfEndings(value.content);
+  // Refreshing on Windows must not discard executable intent already recorded
+  // on POSIX; Git can retain that index bit even though stat cannot expose it.
+  const mode = process.platform === "win32" && previous ? previous.mode : value.mode;
+  return { sha256: text === null ? value.sha256 : hash(text), mode: gitMode(mode) };
+}
+
+function ownedMatches(current, expected, format) {
+  if (!current || !expected) return current === expected;
+  // Windows stat/chmod cannot reliably express Git's executable bit. On POSIX,
+  // retain owner-execute intent while ignoring umask/read/write permission drift.
+  if (process.platform !== "win32" && gitMode(current.mode) !== gitMode(expected.mode)) return false;
+  if (current.sha256 === expected.sha256) return true;
+  const text = textWithLfEndings(current.content);
+  if (text === null) return false;
+  if (hash(text) === expected.sha256) return true;
+  // Earlier schema-1 states stored raw bytes. Accept an old CRLF fingerprint
+  // only if reconstructing those exact line endings proves the same content;
+  // never replace an unknown fingerprint with the current file's content.
+  return format === undefined && hash(text.replace(/\n/g, "\r\n")) === expected.sha256;
+}
+
 function parseJson(bytes, label) {
   try {
     const result = JSON.parse(bytes.toString("utf8"));
@@ -125,10 +160,12 @@ function readState(root) {
     || !/^[a-f0-9]{40}$/.test(state.spec_kit_commit || "") || !SHA256.test(state.preset_sha256 || "")
     || !state.files || typeof state.files !== "object" || Array.isArray(state.files)
     || Object.keys(state.files).length > MAX_FILES || !Array.isArray(state.seeded_files)
-    || state.seeded_files.some(relative => !SEEDS.includes(relative))) throw new Error("Invalid Spec Kit ownership state.");
+    || state.seeded_files.some(relative => !SEEDS.includes(relative))
+    || state.ownership_format !== undefined && state.ownership_format !== OWNERSHIP_FORMAT) throw new Error("Invalid Spec Kit ownership state.");
   for (const [relative, entry] of Object.entries(state.files)) {
     if (!managedPath(relative, state.integration) || !entry || !SHA256.test(entry.sha256 || "")
-      || !Number.isInteger(entry.mode) || entry.mode < 0 || entry.mode > 0o777) throw new Error("Invalid Spec Kit owned file entry.");
+      || !Number.isInteger(entry.mode) || entry.mode < 0 || entry.mode > 0o777
+      || state.ownership_format === OWNERSHIP_FORMAT && ![0o644, 0o755].includes(entry.mode)) throw new Error("Invalid Spec Kit owned file entry.");
   }
   for (const command of COMMANDS) {
     if (!Object.hasOwn(state.files, skillPath(state.integration, command))) throw new Error(`Spec Kit ownership is incomplete for ${command}.`);
@@ -170,7 +207,17 @@ function presetFiles(directory) {
   const root = fs.realpathSync(directory);
   const entries = filesBelow(root);
   if (!entries.has("preset.yml") || !entries.has("templates/constitution-template.md")) throw new Error("The bundled Web Kit Spec Kit preset is incomplete. Update Web Kit first.");
-  return { root, entries, sha256: hash([...entries].map(([name, value]) => `${name}\0${value.sha256}\0`).join("")) };
+  const digest = fingerprint => hash([...entries].map(([name, value]) => `${name}\0${fingerprint(value)}\0`).join(""));
+  return { root, entries, sha256: digest(value => ownedFingerprint(value).sha256),
+    legacy_sha256: [digest(value => value.sha256), digest(value => {
+      const text = textWithLfEndings(value.content);
+      return text === null ? value.sha256 : hash(text.replace(/\n/g, "\r\n"));
+    })] };
+}
+
+function presetMatches(preset, state) {
+  return preset.sha256 === state.preset_sha256
+    || state.ownership_format === undefined && preset.legacy_sha256.includes(state.preset_sha256);
 }
 
 function childEnvironment() {
@@ -440,7 +487,7 @@ function ownedHealth(root, state) {
   for (const [relative, expected] of Object.entries(state.files)) {
     const current = snapshot(root, relative);
     if (!current) missing.push(relative);
-    else if (!same(current, expected)) modified.push(relative);
+    else if (!ownedMatches(current, expected, state.ownership_format)) modified.push(relative);
   }
   return { missing, modified };
 }
@@ -462,7 +509,7 @@ export function getSpecKitStatus(project) {
     if (state.instruction_scope === "local") {
       try { checkPrivate(root, state); } catch (error) { result.errors.push(error.message); }
     }
-    try { result.preset_update_available = presetFiles(PRESET_DIRECTORY).sha256 !== state.preset_sha256; }
+    try { result.preset_update_available = !presetMatches(presetFiles(PRESET_DIRECTORY), state); }
     catch (error) { result.warnings.push(error.message); }
     if (result.preset_update_available) result.warnings.push("An updated Web Kit preset is available; run speckit setup explicitly to refresh owned files.");
     result.status = !state.enabled ? "disabled" : result.errors.length || result.missing.length || result.modified.length ? "needs-attention" : "ready";
@@ -491,7 +538,7 @@ export async function setupSpecKit(project, options = {}, dependencies = {}) {
     const health = ownedHealth(root, previous);
     if (health.modified.length) throw new Error(`Modified Spec Kit managed files were preserved: ${health.modified.join(", ")}. Use project template overrides or restore the owned files before refreshing.`);
     if (previous.enabled && previous.spec_kit_version === SPEC_KIT_VERSION && previous.spec_kit_commit === SPEC_KIT_COMMIT
-      && previous.preset_sha256 === preset.sha256 && previous.instruction_scope === scope && health.missing.length === 0) {
+      && presetMatches(preset, previous) && previous.instruction_scope === scope && health.missing.length === 0) {
       const changed = scope === "local" ? refreshPrivateExclusions(root, previous) : false;
       return { ...getSpecKitStatus(root), changed };
     }
@@ -515,18 +562,18 @@ export async function setupSpecKit(project, options = {}, dependencies = {}) {
           seeded.add(relative);
         } else {
           const expected = previous?.files[relative];
-          if (current && (!expected || !same(current, expected))) throw new Error(`Spec Kit setup conflicts with an existing or modified file: ${relative}. No project files were changed.`);
-          files[relative] = { sha256: value.sha256, mode: value.mode };
+          if (current && (!expected || !ownedMatches(current, expected, previous.ownership_format))) throw new Error(`Spec Kit setup conflicts with an existing or modified file: ${relative}. No project files were changed.`);
+          files[relative] = ownedFingerprint(value, expected);
         }
-        if (!same(current, value)) plan.push({ root, relative, before: current, after: value });
+        if (!ownedMatches(current, ownedFingerprint(value), OWNERSHIP_FORMAT)) plan.push({ root, relative, before: current, after: value });
       }
       for (const [relative, expected] of Object.entries(previous?.files || {})) {
         if (generated.has(relative)) continue;
         const current = snapshot(root, relative);
-        if (current && !same(current, expected)) throw new Error(`An obsolete Spec Kit file has local changes: ${relative}.`);
+        if (current && !ownedMatches(current, expected, previous.ownership_format)) throw new Error(`An obsolete Spec Kit file has local changes: ${relative}.`);
         if (current) plan.push({ root, relative, before: current, after: null });
       }
-      const state = { schema_version: 1, enabled: true, spec_kit_version: SPEC_KIT_VERSION, spec_kit_commit: SPEC_KIT_COMMIT,
+      const state = { schema_version: 1, ownership_format: OWNERSHIP_FORMAT, enabled: true, spec_kit_version: SPEC_KIT_VERSION, spec_kit_commit: SPEC_KIT_COMMIT,
         integration, instruction_scope: scope, preset_id: PRESET_ID, preset_version: PRESET_VERSION, preset_sha256: preset.sha256,
         installed_at: previous?.installed_at || new Date().toISOString(), files, seeded_files: [...seeded].sort() };
       const beforeState = snapshot(root, SPEC_KIT_STATE);

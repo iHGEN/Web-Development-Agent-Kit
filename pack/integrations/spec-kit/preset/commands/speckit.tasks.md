@@ -20,7 +20,10 @@ $ARGUMENTS
    overrides, to maintain `<feature>/tasks.md`. Use unique `T001`-style IDs and
    `- [ ] T001 ...` rows. Group coherent changes, name exact file paths and REQ
    IDs, record dependencies, and mark parallel work only when independent.
-   Include checks required by the changed behavior and existing project rules.
+   Include checks required by the changed behavior and existing project rules,
+   selecting their actual script or registered check IDs during planning.
+   Direct execution results to Web Kit's existing check/requirement records;
+   `tasks.md` holds the planned work and completion checkboxes, not a live log.
 4. Update `web-kit.json`'s `tasks` array with exactly one
    `{id: "T001", requirements: ["REQ-001"]}` entry per task row. Supporting tasks
    may use an empty requirements array. Use only known REQ IDs and no duplicate

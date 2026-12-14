@@ -81,6 +81,218 @@ function generateFixture(stage, { integration, presetDirectory }) {
 
 const setup = (project, options = {}, generate = generateFixture) => setupSpecKit(project, options, { generate });
 
+function generateCheckoutFixture(stage, options) {
+  if (!specify) return generateFixture(stage, options);
+  run(specify, ["init", "--here", "--integration", options.integration, "--script", "py", "--non-interactive",
+    "--ignore-agent-tools", "--integration-options=--events false", "--preset", options.presetDirectory], stage);
+}
+
+function workingTree(project) {
+  return Object.fromEntries(Object.entries(tree(project)).filter(([relative]) => relative !== ".git" && !relative.startsWith(".git/")));
+}
+
+function presetEntries(directory) {
+  const entries = [];
+  function walk(root, prefix = "") {
+    for (const item of fs.readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const relative = prefix ? `${prefix}/${item.name}` : item.name;
+      if (item.isDirectory()) walk(path.join(root, item.name), relative);
+      else entries.push([relative, fs.readFileSync(path.join(root, item.name))]);
+    }
+  }
+  walk(directory);
+  return entries;
+}
+
+async function committedSharedFixture(name, { mask = 0o022, legacy, crlf = false } = {}) {
+  const project = fixture(name, { git: true });
+  run("git", ["config", "core.autocrlf", crlf ? "true" : "false"], project);
+  fs.cpSync(path.join(repo, "pack/runtime"), path.join(project, ".agent-core/bin"), { recursive: true });
+  fs.cpSync(path.join(repo, "pack/rules"), path.join(project, ".agent-core/rules"), { recursive: true });
+  const preset = path.join(project, ".agent-core/integrations/spec-kit/preset");
+  fs.cpSync(path.join(repo, "pack/integrations/spec-kit/preset"), preset, { recursive: true });
+  const beforeMask = process.umask(mask);
+  try { await setup(project, { presetDirectory: preset }, generateCheckoutFixture); }
+  finally { process.umask(beforeMask); }
+  if (legacy) {
+    const state = JSON.parse(read(project, SPEC_KIT_STATE));
+    delete state.ownership_format;
+    for (const relative of Object.keys(state.files)) {
+      if (crlf) write(project, relative, read(project, relative).replace(/\r?\n/g, "\r\n"));
+      state.files[relative] = { sha256: hash(fs.readFileSync(path.join(project, relative))), mode: fs.statSync(path.join(project, relative)).mode & 0o777 };
+    }
+    if (crlf) for (const [relative, content] of presetEntries(preset)) write(preset, relative, content.toString("utf8").replace(/\r?\n/g, "\r\n"));
+    state.preset_sha256 = hash(presetEntries(preset).map(([relative, content]) => `${relative}\0${hash(content)}\0`).join(""));
+    write(project, SPEC_KIT_STATE, state);
+  }
+  run("git", ["add", "."], project);
+  run("git", ["-c", "user.name=Spec Kit test", "-c", "user.email=spec-kit@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "Shared setup fixture"], project);
+  return project;
+}
+
+async function assertSharedCloneUsable(origin, name, autocrlf) {
+  const project = path.join(temp, name);
+  const beforeMask = process.umask(0o022);
+  try { run("git", ["clone", "--quiet", "--no-local", "--config", `core.autocrlf=${autocrlf}`, "--", origin, project], temp); }
+  finally { process.umask(beforeMask); }
+  assert.equal(run("git", ["status", "--porcelain"], project).stdout, "", "the transformed checkout must be clean before checking ownership");
+  const installedRuntime = path.join(project, ".agent-core/bin/speckit.mjs");
+  const before = workingTree(project);
+  const inspect = () => JSON.parse(run(process.execPath, [installedRuntime, "status", "--project", project, "--json"], project, { PATH: "" }).stdout);
+  const status = inspect();
+  assert.equal(status.status, "ready");
+  assert.equal(status.preset_update_available, false, "installed preset checkout conversion must not be mistaken for an update");
+  const repeated = JSON.parse(run(process.execPath, [installedRuntime, "setup", "--project", project, "--json"], project, { PATH: "" }).stdout);
+  assert.equal(repeated.status, "ready");
+  assert.equal(repeated.changed, false, "clean transformed checkout must not need upstream generation or rewriting");
+  assert.deepEqual(workingTree(project), before, "read/status and repeated setup must preserve checkout bytes and modes");
+
+  run(process.execPath, [path.join(project, ".agent-core/bin/work-progress.mjs"), "start", "--project", project,
+    "--task-id", "CHECKOUT-001", "--classification", "LARGE", "--local-only"], project);
+  run(process.execPath, [installedRuntime, "context", "--project", project, "--task-id", "CHECKOUT-001", "--feature", "specs/checkout", "--json"], project, { PATH: "" });
+  write(project, "specs/checkout/spec.md", "# Shared checkout\nREQ-001: Use the shared installation.\n");
+  write(project, "specs/checkout/web-kit.json", { schema_version: 1, task_id: "CHECKOUT-001",
+    requirements: [{ id: "REQ-001", description: "Use the shared installation", acceptance: "Context and attachment work after Git checkout" }], tasks: [] });
+  const attached = JSON.parse(run(process.execPath, [installedRuntime, "attach", "--project", project,
+    "--task-id", "CHECKOUT-001", "--feature", "specs/checkout", "--json"], project, { PATH: "" }).stdout);
+  assert.equal(attached.changed, true);
+
+  if (process.platform !== "win32") {
+    const executable = ".specify/scripts/python/common.py";
+    const previous = fs.statSync(path.join(project, executable)).mode & 0o777;
+    fs.chmodSync(path.join(project, executable), previous ^ 0o100);
+    assert.ok(getSpecKitStatus(project).modified.includes(executable), "a changed POSIX owner-execute bit must still be detected");
+    fs.chmodSync(path.join(project, executable), previous);
+  }
+  const changedSkill = ".agents/skills/speckit-implement/SKILL.md";
+  fs.appendFileSync(path.join(project, changedSkill), "\nGenuine authored instruction change.\n");
+  assert.ok(getSpecKitStatus(project).modified.includes(changedSkill));
+  const edited = workingTree(project);
+  const refused = spawnSync(process.execPath, [installedRuntime, "setup", "--project", project, "--json"],
+    { cwd: project, encoding: "utf8", env: { ...process.env, PATH: "" }, timeout: 30000 });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /Modified Spec Kit managed files were preserved/);
+  assert.deepEqual(workingTree(project), edited, "real authored edits must be preserved, never rebaselined");
+}
+
+test("shared Git clone under a different umask preserves installed setup and detects genuine edits", { skip: process.platform === "win32" }, async () => {
+  const origin = await committedSharedFixture("shared-umask-origin", { mask: 0o002 });
+  await assertSharedCloneUsable(origin, "shared-umask-clone", false);
+});
+
+test("shared Git clone with CRLF conversion keeps the installed runtime and bundled preset usable", async () => {
+  const origin = await committedSharedFixture("shared-crlf-origin");
+  await assertSharedCloneUsable(origin, "shared-crlf-clone", true);
+});
+
+test("legacy raw ownership fingerprints remain valid through LF-to-CRLF Git checkout", async () => {
+  const origin = await committedSharedFixture("legacy-lf-origin", { legacy: true, mask: 0o002 });
+  await assertSharedCloneUsable(origin, "legacy-crlf-clone", true);
+});
+
+test("legacy raw ownership fingerprints remain valid through CRLF-to-LF Git checkout", async () => {
+  const origin = await committedSharedFixture("legacy-crlf-origin", { legacy: true, crlf: true });
+  await assertSharedCloneUsable(origin, "legacy-lf-clone", false);
+});
+
+function changedPreset(name) {
+  const preset = path.join(temp, name);
+  fs.cpSync(path.join(repo, "pack/integrations/spec-kit/preset"), preset, { recursive: true });
+  fs.appendFileSync(path.join(preset, "templates/tasks-template.md"), "\nUpdated task-planning guidance.\n");
+  return preset;
+}
+
+test("refresh upgrades transformed legacy ownership while preserving unchanged bytes and removing owned obsolete files", async () => {
+  const project = fixture("legacy-refresh");
+  const obsolete = ".specify/templates/obsolete-template.md";
+  await setup(project, {}, (stage, options) => {
+    generateFixture(stage, options);
+    write(stage, obsolete, "# Former generated template\n", 0o664);
+  });
+  const state = JSON.parse(read(project, SPEC_KIT_STATE));
+  delete state.ownership_format;
+  state.preset_sha256 = hash(presetEntries(path.join(repo, "pack/integrations/spec-kit/preset"))
+    .map(([relative, content]) => `${relative}\0${hash(content)}\0`).join(""));
+  for (const relative of Object.keys(state.files)) {
+    const filename = path.join(project, relative);
+    state.files[relative] = { sha256: hash(fs.readFileSync(filename)), mode: fs.statSync(filename).mode & 0o777 };
+    write(project, relative, read(project, relative).replace(/\r?\n/g, "\r\n"));
+    if (process.platform !== "win32") fs.chmodSync(filename, state.files[relative].mode | 0o020);
+  }
+  write(project, SPEC_KIT_STATE, state);
+  const unchanged = ".agents/skills/speckit-specify/SKILL.md";
+  const beforeUnchanged = workingTree(project)[unchanged];
+  const result = await setup(project, { presetDirectory: changedPreset("legacy-refresh-preset") }, (stage, options) => {
+    generateFixture(stage, options);
+    write(stage, ".specify/templates/spec-template.md", "# Refreshed generated template\n");
+  });
+  assert.equal(result.status, "ready");
+  assert.equal(result.changed, true);
+  assert.equal(read(project, ".specify/templates/spec-template.md"), "# Refreshed generated template\n");
+  assert.equal(fs.existsSync(path.join(project, obsolete)), false);
+  assert.deepEqual(workingTree(project)[unchanged], beforeUnchanged, "a real refresh must retain unchanged checkout bytes and permissions");
+  const updated = JSON.parse(read(project, SPEC_KIT_STATE));
+  assert.equal(updated.ownership_format, "text-lf-git-mode-v1");
+  assert.equal(Object.hasOwn(updated.files, obsolete), false);
+});
+
+test("portable ownership never weakens exact in-flight content or permission checks", async () => {
+  for (const mutation of process.platform === "win32" ? ["line-endings"] : ["line-endings", "permissions"]) {
+    const project = fixture(`exact-snapshot-${mutation}`);
+    await setup(project);
+    const stateBefore = read(project, SPEC_KIT_STATE);
+    const relative = ".specify/presets/web-kit/templates/tasks-template.md";
+    const target = path.join(project, relative);
+    const beforeContent = read(project, relative);
+    const beforeMode = fs.statSync(target).mode & 0o777;
+    const originalOpen = fs.openSync;
+    let changed = false;
+    fs.openSync = function (filename, flags) {
+      if (!changed && flags === "wx" && String(filename).startsWith(target + ".web-kit-")) {
+        changed = true;
+        if (mutation === "line-endings") write(project, relative, beforeContent.replace(/\r?\n/g, "\r\n"));
+        else fs.chmodSync(target, beforeMode ^ 0o020);
+      }
+      return originalOpen.apply(this, arguments);
+    };
+    try { await assert.rejects(setup(project, { presetDirectory: changedPreset(`exact-preset-${mutation}`) }), /Concurrent change detected/); }
+    finally { fs.openSync = originalOpen; }
+    assert.equal(changed, true, "the mutation must occur after the initial exact snapshot check");
+    assert.equal(read(project, SPEC_KIT_STATE), stateBefore, "a failed refresh must not activate new ownership");
+    assert.equal(read(project, relative), mutation === "line-endings" ? beforeContent.replace(/\r?\n/g, "\r\n") : beforeContent);
+    assert.equal(fs.statSync(target).mode & 0o777, mutation === "permissions" ? beforeMode ^ 0o020 : beforeMode);
+  }
+});
+
+test("Windows-mode refresh retains known executable intent for a later POSIX Git clone", { skip: process.platform === "win32" }, async () => {
+  const project = fixture("windows-mode-refresh", { git: true });
+  await setup(project);
+  run("git", ["add", "."], project);
+  const commit = message => run("git", ["-c", "user.name=Spec Kit test", "-c", "user.email=spec-kit@example.invalid",
+    "-c", "commit.gpgsign=false", "commit", "-qm", message], project);
+  commit("Before Windows-mode refresh");
+  run("git", ["config", "core.filemode", "false"], project);
+  const script = ".specify/scripts/python/common.py";
+  assert.match(run("git", ["ls-files", "--stage", "--", script], project).stdout, /^100755 /);
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  try {
+    // This exercises Windows mode semantics on POSIX; it is not native OS acceptance.
+    Object.defineProperty(process, "platform", { value: "win32" });
+    await setup(project, { presetDirectory: changedPreset("windows-mode-preset") }, (stage, options) => {
+      generateFixture(stage, options);
+      write(stage, script, "# Refreshed script content\n", 0o644);
+    });
+  } finally { Object.defineProperty(process, "platform", originalPlatform); }
+  assert.equal(JSON.parse(read(project, SPEC_KIT_STATE)).files[script].mode, 0o755);
+  run("git", ["add", "."], project);
+  assert.match(run("git", ["ls-files", "--stage", "--", script], project).stdout, /^100755 /);
+  commit("After Windows-mode refresh");
+  const clone = path.join(temp, "after-windows-mode-clone");
+  run("git", ["clone", "--quiet", "--no-local", "--config", "core.autocrlf=false", "--", project, clone], temp);
+  assert.equal(run("git", ["status", "--porcelain"], clone).stdout, "");
+  assert.equal(getSpecKitStatus(clone).status, "ready");
+});
+
 test("disabled status is read-only and needs neither uv nor Python", () => {
   const project = fixture("disabled");
   const before = tree(project);

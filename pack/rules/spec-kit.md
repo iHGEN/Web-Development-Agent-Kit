@@ -69,14 +69,23 @@ principles; template text does not create new product or governance requirements
    manifest mapping, attach again, and use consistency analysis when it answers
    a concrete question. Obtain the existing independent Plan Validator's result.
 6. Continue Web Kit implementation and executed verification. Update task
-   completion markers only from actual work. Preserve the existing check,
-   requirement-verification, review and final-validation mechanisms.
+   completion markers only from actual work. Run checks through
+   `work-progress.mjs check-run`; record execution results and links in the
+   existing check and requirement-verification records. Preserve the review and
+   final-validation mechanisms.
 
 The author does not self-approve. Attachment is one atomic job mutation; it does
 not grant spec/plan approval, record tests as passed, close findings, mark work
 DONE, commit, push or open a PR. Unchanged reattachment preserves current evidence.
 Material changes invalidate affected evidence and require the existing
 revalidation route. A task checkbox is progress metadata, not test evidence.
+
+Execution logs and result links do not belong in the approved `tasks.md`. Update
+only its completion checkboxes while executing the plan. Use Web Kit's evidence
+commands even if an older task file's Evidence section asks for result links;
+leave the approved task text intact instead of rewriting its format. Material
+task instructions and dependencies still require the normal PLANNING,
+reattachment and independent validation route when they change.
 
 ## Manifest contract
 

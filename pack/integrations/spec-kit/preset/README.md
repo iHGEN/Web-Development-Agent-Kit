@@ -66,7 +66,11 @@ rejected; never silently erase existing acceptance obligations.
 
 Material spec, plan, or task changes require reattachment and affected
 independent validation. Updating only a task's checkbox does not change the
-plan or grant requirement verification.
+plan or grant requirement verification. Execution results and links belong in
+Web Kit's existing check/requirement records, recorded through `work-progress.mjs`
+commands. Do not append them to the approved task document, including when an
+older template's Evidence section suggested doing so. Preserve that document's
+text during execution; no format migration is needed to use the existing records.
 
 ## Customization and validation
 
