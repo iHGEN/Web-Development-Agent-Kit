@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { applyProjectProfile, readJson, writeJson } from "./project-profile.mjs";
 import { applyAiCompatibility, assertLocalMigrationSafe, assertSharedTransitionSafe, findUnmanagedGraphifyConflicts, hasLocalInstructionScope, localInstructionCompatibility, localInstructionPrivacy, localAdapterStatus, protectLocalInstructions, ROLE_START, ROLE_END } from "./ai-compat.mjs";
+import { getSpecKitStatus } from "../pack/runtime/speckit.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,7 +14,7 @@ const PACK = path.join(KIT_ROOT, "pack");
 const VERSION = fs.readFileSync(path.join(KIT_ROOT, "VERSION"), "utf8").trim();
 const SECURITY_REVIEW_STATE_EXCLUDE = "/.agent-core/security-reviews/";
 const IGNORE_DIRS = new Set([
-  ".git", ".agents", ".agent-core", "node_modules", "vendor", "bin", "obj",
+  ".git", ".agents", ".agent-core", ".specify", "node_modules", "vendor", "bin", "obj",
   ".next", "dist", "build", "coverage", ".idea", ".vscode", ".cache", "graphify-out",
 ]);
 
@@ -262,6 +263,9 @@ function install(project, options = {}) {
   copyTree(path.join(PACK, "contracts"), path.join(core, "contracts"));
   copyTree(path.join(PACK, "registry"), path.join(core, "registry"));
   copyTree(path.join(PACK, "runtime"), path.join(core, "bin"));
+  // Ship optional providers as inert resources. Only their explicit setup command
+  // may install upstream tooling or generate native agent instructions.
+  copyTree(path.join(PACK, "integrations"), path.join(core, "integrations"));
 
   const skillRoot = path.join(project, ".agents", "skills");
   fs.mkdirSync(skillRoot, { recursive: true });
@@ -318,7 +322,7 @@ function doctor(project) {
     ? fs.readdirSync(skillRoot, { withFileTypes: true }).filter((e) => e.isDirectory() && fs.existsSync(path.join(skillRoot, e.name, "SKILL.md"))).map((e) => e.name).sort()
     : [];
   const missing = expected.filter((skill) => !installed.includes(skill));
-  const stale = installed.filter((skill) => !expected.includes(skill));
+  const additional = installed.filter((skill) => !expected.includes(skill));
   const agentDir = path.join(project, ".agent-core", "agents");
   const agentFiles = fs.existsSync(agentDir) ? fs.readdirSync(agentDir).filter((name) => name.endsWith(".md")) : [];
   const local = hasLocalInstructionScope(project);
@@ -381,8 +385,13 @@ function doctor(project) {
   console.log(`Session Controller: ${fs.existsSync(sessionController) ? "OK" : "MISSING"}`);
   console.log(`Context rollover rule: ${fs.existsSync(rolloverRule) ? "OK" : "MISSING"}`);
   console.log(`Graphify graph: ${actualGraphReady ? "READY" : "NOT READY"}`);
+  const specKit = getSpecKitStatus(project);
+  console.log(`Spec Kit planning (optional): ${specKit.status.toUpperCase()}`);
+  if (specKit.status === "needs-attention" || specKit.preset_update_available) {
+    console.log("Spec Kit details: run `npx @ihgen/web-kit speckit status --json`; base Web Kit remains available.");
+  }
   if (missing.length) console.log(`Missing skills: ${missing.join(", ")}`);
-  if (stale.length) console.log(`Installed but no longer detected: ${stale.join(", ")}`);
+  if (additional.length) console.log(`Additional installed skills (outside automatic detection): ${additional.join(", ")}`);
   if (staleSharedRoles.length) console.log(`Shared files still containing Web Kit roles: ${staleSharedRoles.join(", ")}`);
   if (missingAdapters.length) console.log(`Inactive local AI adapters: ${missingAdapters.map(([name]) => name).join(", ")}`);
   if (warnings.length) {

@@ -272,6 +272,21 @@ try {
     assertPreserved(fixture, original);
   });
 
+  check("unfinished Spec Kit planning does not veto explicit PR creation", () => {
+    const fixture = createFixture("unfinished spec planning");
+    write(fixture.project, ".agent-core/state/speckit.json", '{"enabled":true,"status":"incomplete"}\n');
+    write(fixture.project, "specs/042-feature/spec.md", "# Requested feature\nREQ-001 is unresolved.\n");
+    write(fixture.project, "specs/042-feature/checklists/requirements.md", "- [ ] Clarify the open requirement\n");
+    write(fixture.project, "specs/042-feature/analysis.md", "CRITICAL: outstanding planning finding\n");
+    // A real call to the optional provider would fail, proving the PR route does
+    // not add it as a prerequisite even when its records are incomplete.
+    write(fixture.project, ".agent-core/bin/speckit.mjs", "throw new Error('Spec Kit must not run during explicit PR creation');\n");
+    const original = snapshot(fixture);
+    assertPublished(fixture, invoke(fixture, ["pr"], ["--title", "Requested PR despite unfinished planning"]));
+    assertPreserved(fixture, original);
+    assert.equal(JSON.parse(fs.readFileSync(fixture.stateFile, "utf8")).quality.known_findings.length, 8);
+  });
+
   check("explicit source selects retained fixes without disturbing either checkout", () => {
     const fixture = createFixture("retained source", { dirty: true });
     const original = snapshot(fixture);

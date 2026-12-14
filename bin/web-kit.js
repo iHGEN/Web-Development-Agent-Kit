@@ -46,6 +46,8 @@ Explicit commands:
   npx @ihgen/web-kit review @autofix
   npx @ihgen/web-kit review @autofix --no-pr
   npx @ihgen/web-kit graphify
+  npx @ihgen/web-kit speckit setup --integration codex
+  npx @ihgen/web-kit speckit status --json
   npx @ihgen/web-kit session codex --prompt "<task>"
   npx @ihgen/web-kit session claude --prompt "<task>"
 
@@ -96,6 +98,10 @@ Automatic context rollover:
 
 Graphify is optional. If Graphify is requested and Python is absent, Web Kit bootstraps uv;
 uv then manages Graphify's Python runtime. Without Graphify, Web Kit stays fully Node-only.
+
+Spec Kit is an optional planning provider for LARGE/high-risk tasks. Its explicit setup
+uses uv and Python 3.11+; ordinary Web Kit installation, update, status and review do not.
+Use npx @ihgen/web-kit speckit --help for setup and artifact handoff commands.
 
 Examples:
   npx @ihgen/web-kit

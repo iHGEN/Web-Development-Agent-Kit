@@ -15,6 +15,18 @@ Translate substantial user requests into concise, verifiable engineering require
 7. Send the spec to an **independent Spec Validator**. Do not self-approve.
 8. After approval, route to the existing Architect / Plan Validator and execution flow.
 
+## Optional Spec Kit provider
+
+If the project has enabled Spec Kit and this is already a LARGE/high-risk task,
+follow `.agent-core/rules/spec-kit.md`. Use its explicit task/feature context to
+write `specs/<feature>/spec.md` and `web-kit.json`, then attach that artifact set
+through `.agent-core/bin/speckit.mjs attach`. The attachment registers the same
+spec and criteria with the existing job; do not also create a second spec under
+`.agent-core/plans/`. Obtain independent Spec Validator approval as usual.
+Clarification retains requirement IDs and reattaches material changes before
+independent revalidation. Setup is an explicit project opt-in, never an automatic
+step for every request.
+
 ## Constraints
 - Never require a formal spec for a SMALL low-risk task. MEDIUM keeps its single 3–6 bullet plan unless risk escalates.
 - Prefer numbered behavioral contracts over lengthy narratives.

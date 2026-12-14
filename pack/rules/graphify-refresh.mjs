@@ -15,7 +15,7 @@ const GRAPHIFY_MCP_CONFIGS = [
   ".vscode/mcp.json", ".codex/config.toml",
 ];
 const IGNORED_PARTS = new Set([
-  ".git", ".agent-core", ".agents", "graphify-out", "node_modules", "vendor",
+  ".git", ".agent-core", ".agents", ".specify", "graphify-out", "node_modules", "vendor",
   "bin", "obj", ".next", "dist", "build", "coverage", ".cache", ".idea", ".vscode",
 ]);
 const IGNORED_FILES = new Set([".agent-kit.json", ".agent-kit-source.json"]);
