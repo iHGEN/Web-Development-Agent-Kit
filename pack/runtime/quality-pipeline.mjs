@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { captureReviewSnapshot, reviewContextDigest, validateReviewArtifact,
   readSpecificationFile as relativeSafeFile, specificationDigest as specDigest } from "./review-contract.mjs";
 import { resolveCheckCommand } from "./check-command.mjs";
+import { assertSpecKitArtifactsCurrent } from "./speckit-artifacts.mjs";
 
 // Runtime and deployment inputs, not just conventional JS/TS suffixes.
 const SOURCE_EXTENSIONS = new Set([
@@ -24,7 +25,7 @@ const SOURCE_BASENAMES = new Set([
   ".eslintrc", ".prettierrc", ".env.example",
 ]);
 const SKIP_DIRS = new Set([
-  ".git", ".agent-core", ".agents", "node_modules", "vendor", "dist",
+  ".git", ".agent-core", ".agents", ".specify", "node_modules", "vendor", "dist",
   "build", "coverage", ".next", ".cache", "graphify-out", ".venv", "target",
 ]);
 const REVIEW_RESULTS = new Set(["PASS", "FAIL"]);
@@ -83,7 +84,7 @@ function assertPlanning(job) {
     throw new Error("Formal specification changes require returning the job to PLANNING and revalidating the plan.");
   }
 }
-function invalidatePlan(job) {
+export function invalidatePlan(job) {
   if (!job.governance?.plan_validator_required) return;
   job.plan.status = "PENDING";
   job.plan.validator = {
@@ -254,6 +255,10 @@ export function evaluateQuality(job, project) {
   const prBound = job.pr_bound === true;
   let reviewArtifactCurrent = prBound ? false : null;
   const scope = scopeState(project, job.task_id, prBound);
+  if (job.status !== "DONE") {
+    try { assertSpecKitArtifactsCurrent(project, job); }
+    catch (error) { acceptanceReasons.push(error.message); }
+  }
   if (formal && !specificationReady(job, project)) acceptanceReasons.push("Specification approval missing or stale.");
   if ((formal || prBound) && !contract) acceptanceReasons.push("No acceptance criteria registered.");
   for (const req of quality.requirements) {
@@ -436,7 +441,7 @@ function report(job, project) {
 }
 function formalOrRequirements(job) { return Boolean(job.pr_bound || job.quality.required || job.quality.requirements.length); }
 export const QUALITY_COMMANDS = new Set([
-  "spec-set", "requirement-add", "spec-validate", "requirement-verify",
+  "spec-set", "requirement-add", "requirement-revise", "spec-validate", "requirement-verify",
   "check-require", "check-run", "quality-review", "report", "audit", "benchmark",
 ]);
 export function runQualityCommand(project, command, args, loadJob, writeJob) {
@@ -469,6 +474,9 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
   if (command === "spec-set") {
     assertPlanning(job);
     const spec = relativeSafeFile(project, arg(args, "--file"));
+    if (job.spec_kit && spec.relative !== job.spec_kit.paths?.spec) {
+      throw new Error("A Spec Kit task must use its canonical spec.md; update and attach that feature instead of registering a second specification.");
+    }
     quality.spec.file = spec.relative;
     quality.spec.validator = { status: "PENDING", source: null, digest: null, evidence: [] };
     for (const req of quality.requirements) req.verification = { status: "PENDING", method: null, source_digest: null, evidence: [] };
@@ -490,6 +498,27 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     quality.spec.validator = { status: "PENDING", source: null, digest: null, evidence: [] };
     invalidateReview(job);
     invalidatePlan(job);
+  } else if (command === "requirement-revise") {
+    assertPlanning(job);
+    if (quality.required && job.status !== "PLANNING") throw new Error("Formal requirement amendments must be made in PLANNING.");
+    const id = String(arg(args, "--id") || "").trim();
+    const description = String(arg(args, "--description") || "").trim();
+    const acceptance = String(arg(args, "--acceptance") || "").trim();
+    if (!/^REQ-[0-9]{3,6}$/.test(id) || !description || !acceptance || description.length > 1000 || acceptance.length > 1000) {
+      throw new Error("Requirement revision needs an existing REQ-###, --description and --acceptance (max 1000 chars each).");
+    }
+    const requirement = quality.requirements.find(item => item.id === id);
+    if (!requirement) throw new Error("Cannot revise an unregistered requirement: " + id);
+    const evidence = requireEvidence(args);
+    if (quality.spec.file && !relativeSafeFile(project, quality.spec.file).content.includes(id)) throw new Error("Requirement ID must remain in the specification.");
+    if (requirement.description === description && requirement.acceptance === acceptance) return report(job, project);
+    requirement.amendment = { previous: { description: requirement.description, acceptance: requirement.acceptance }, evidence, at: now() };
+    requirement.description = description;
+    requirement.acceptance = acceptance;
+    requirement.verification = { status: "PENDING", method: null, source_digest: null, evidence: [] };
+    quality.spec.validator = { status: "PENDING", source: null, digest: null, evidence: [] };
+    invalidateReview(job);
+    invalidatePlan(job);
   } else if (command === "spec-validate") {
     assertPlanning(job);
     const result = String(arg(args, "--result") || "").toUpperCase();
@@ -497,6 +526,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     const validator = requireRole(args, "--validator", job);
     const evidence = requireEvidence(args);
     if (result === "APPROVED") {
+      assertSpecKitArtifactsCurrent(project, job);
       if (!quality.spec.file || !quality.requirements.length) throw new Error("An approved spec needs a file and acceptance criteria.");
       const content = relativeSafeFile(project, quality.spec.file).content;
       if (quality.requirements.some((r) => !content.includes(r.id))) throw new Error("Spec must contain every registered requirement ID.");

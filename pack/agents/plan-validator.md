@@ -30,6 +30,12 @@ Use `REVISE` or `REJECTED` instead of `APPROVED` when appropriate. The runtime r
 
 The validator must not use the same routed role identity as the current planning/implementation worker.
 
+For a job using the optional Spec Kit provider, inspect the canonical `plan.md`,
+`tasks.md`, and requirement/task mapping referenced by the job. Reattach changed
+planning artifacts before recording approval so the snapshot matches the work
+being reviewed. Spec Kit consistency analysis is supporting evidence; the
+independent plan validation remains this existing stage.
+
 ## Validation scope
 
 Validate **material implementation chunks**, not every file edit, DTO, helper, test, route wire-up, or other tightly related sub-action.

@@ -64,6 +64,13 @@ targeted discovery -> 3-6 execution bullets -> implementation -> tests/relevant 
 
 Route Spec Writer -> independent Spec Validator -> Architect/Plan Validator -> implementation and the required specialist/final gates. Register testable REQ criteria before implementation.
 
+If the project opted into Spec Kit, use `.agent-core/rules/spec-kit.md` as the
+planning provider inside those existing stages. Pass the exact task ID and
+feature directory to every worker; keep one spec/plan/task set. Setup, analysis,
+and checklists do not become prerequisites for the direct PR or standalone
+review/autofix routes. Ordinary SMALL/MEDIUM tasks retain their proportional
+workflow and require no Spec Kit tooling.
+
 High-risk includes material changes to trust/security boundaries, public contracts, schema/migrations, destructive operations, major dependencies, and release/deployment architecture.
 
 ## Routing rules

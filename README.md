@@ -17,6 +17,10 @@ Graphify is optional. Graphify uses Python internally, but when you opt into Gra
 
 If Graphify or uv cannot be installed, Web Kit continues normally in standard routed-context mode.
 
+Spec Kit is an optional planning provider for LARGE/high-risk features. Its
+explicit setup uses `uv` and Python 3.11+; ordinary Web Kit commands do not require
+them. See [Spec Kit integration](docs/SPEC_KIT.md).
+
 ## Quick start
 
 Install/update Web Kit in the project:
@@ -42,6 +46,8 @@ npx @ihgen/web-kit update
 npx @ihgen/web-kit doctor
 npx @ihgen/web-kit scan
 npx @ihgen/web-kit graphify
+npx @ihgen/web-kit speckit setup --integration codex
+npx @ihgen/web-kit speckit status --json
 npx @ihgen/web-kit status
 npx @ihgen/web-kit status --task-id TASK-042
 npx @ihgen/web-kit progress help
@@ -60,6 +66,27 @@ run security-review
 run security-review deep
 run security-review base main
 ```
+
+## Optional Spec Kit planning
+
+Enable GitHub Spec Kit for a project with `npx @ihgen/web-kit speckit setup`.
+The provider pins an upstream release and applies the bundled Web Kit preset.
+It generates one canonical `specs/<feature>/spec.md`, `plan.md`, `tasks.md` and
+requirement/task manifest through the selected agent's planning skills. The
+existing Spec Validator and Plan Validator review those same artifacts, and
+Web Kit continues implementation, executed checks, independent code review and
+PR routing. SMALL and ordinary MEDIUM tasks retain their existing paths.
+
+```bash
+npx @ihgen/web-kit speckit context --task-id TASK-042 --feature specs/042-campaign-games --json
+npx @ihgen/web-kit speckit attach --task-id TASK-042 --feature specs/042-campaign-games
+```
+
+Setup checks generated files in a separate directory before copying them into
+the project, preserves user instructions and existing constitutions, and reports
+collisions. Status is read-only. Explicit PR creation remains independent of
+Spec Kit checklists or readiness, and Dot remains the configured CI/CD executor.
+See [setup, artifact handoff and maintenance](docs/SPEC_KIT.md).
 
 ## Adaptive agent efficiency
 

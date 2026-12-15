@@ -10,6 +10,7 @@ Security review: `.agent-core/rules/security-review.md`
 Standalone changes review: `.agent-core/rules/changes-review.md`
 Explicit PR creation: `.agent-core/rules/pr-creation.md`
 Pre-PR review and scope fence: `.agent-core/rules/pre-pr-review.md`
+Optional Spec Kit planning provider: `.agent-core/rules/spec-kit.md`
 
 ## Core operating principle
 
@@ -170,6 +171,14 @@ discovery -> Spec Writer -> independent Spec Validator -> impact/design -> forma
 ```
 
 Formal planning remains appropriate here, but even LARGE tasks should plan only to the level required to safely implement. Planning is not rewarded for detail beyond executable necessity. New formal jobs must register the spec and acceptance criteria with work-progress.mjs and obtain independent spec approval before plan approval. See .agent-core/rules/requirements-quality.md.
+
+When the project has opted into Spec Kit, use `spec-kit.md` within these existing
+Spec Writer and planning stages. Its spec, plan and tasks form one canonical
+artifact set, linked to the existing job. Keep the independent Spec Validator,
+Plan Validator, implementation routing and executed verification. Do not route
+SMALL/ordinary MEDIUM work, standalone review/autofix, or explicit PR creation
+through a Spec Kit prerequisite. An unavailable optional provider leaves the
+normal formal-planning route available; preserve any already authored artifacts.
 
 ## Phase 3 — Agent routing
 

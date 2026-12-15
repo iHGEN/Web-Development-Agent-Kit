@@ -225,10 +225,58 @@ function runPrOpen(rawArgs) {
   return runNode(engine, forwarded, { cwd: project });
 }
 
+function runSpecKit(rawArgs) {
+  const forwarded = [];
+  let projectOption;
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i];
+    if (arg !== "--project" && !arg.startsWith("--project=")) {
+      forwarded.push(arg);
+      continue;
+    }
+    if (projectOption !== undefined) throw new Error("--project may only be supplied once.");
+    projectOption = arg === "--project" ? rawArgs[++i] : arg.slice("--project=".length);
+    if (!projectOption || projectOption.startsWith("--") || /[\0\r\n]/.test(projectOption)) {
+      throw new Error("--project requires a path.");
+    }
+  }
+  if (forwarded.includes("--help") || forwarded.includes("-h") || forwarded[0] === "help") {
+    console.log([
+      "iHGEN Web Kit — Optional Spec Kit Planning", "", "Usage:",
+      "  npx @ihgen/web-kit speckit setup [--integration codex|claude]",
+      "  npx @ihgen/web-kit speckit status [--json]",
+      "  npx @ihgen/web-kit speckit context --task-id <id> --feature specs/<name> --json",
+      "  npx @ihgen/web-kit speckit attach --task-id <id> --feature specs/<name>", "",
+      "All commands accept --project <path>; the installed project is used without an automatic update.",
+      "Setup opts this project into the pinned Spec Kit planning provider and requires uv.",
+      "Status is read-only and needs no Python, uv, network access, or AI process.",
+      "Context and attach use existing LARGE/high-risk jobs and explicit feature paths.",
+      "The provider does not approve specifications, plans, checks or pull requests.",
+      "Explicit PR creation continues to use npx @ihgen/web-kit pr.",
+    ].join("\n"));
+    return 0;
+  }
+  const project = resolve(projectOption || process.cwd());
+  const engine = join(project, ".agent-core", "bin", "speckit.mjs");
+  if (!existsSync(engine)) {
+    console.error("Spec Kit integration is missing. Run Web Kit update separately, then retry speckit.");
+    return 1;
+  }
+  return runNode(engine, [...(forwarded.length ? forwarded : ["status"]), "--project", project], { cwd: project });
+}
+
 const args = process.argv.slice(2);
 if (args[0] === "pr" || args[0] === "open-pr") {
   try {
     process.exit(runPrOpen(args.slice(1)));
+  } catch (error) {
+    console.error("[Web Kit] " + error.message);
+    process.exit(2);
+  }
+}
+if (args[0] === "speckit") {
+  try {
+    process.exit(runSpecKit(args.slice(1)));
   } catch (error) {
     console.error("[Web Kit] " + error.message);
     process.exit(2);

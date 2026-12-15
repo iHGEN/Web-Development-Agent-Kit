@@ -36,6 +36,13 @@ Python, pip, and pipx are not Web-Kit runtime requirements.
 
 Graphify is optional. If Graphify is requested, Web Kit may bootstrap `uv`; `uv` can manage Graphify's Python runtime without requiring the user to manually install Python first. If Graphify cannot be installed or used, Web Kit continues in standard routing mode.
 
+Spec Kit is an optional planning provider enabled per project through
+`npx @ihgen/web-kit speckit setup`. Only that explicit setup requires `uv` and
+its Python runtime. Follow `.agent-core/rules/spec-kit.md` within existing formal
+planning stages; use one artifact set and the existing independent validators.
+Preserve the SMALL/MEDIUM routes and explicit PR-creation priority. Project-owned
+instructions and native session configuration remain under their existing owners.
+
 ## Canonical authority
 
 An explicit user command to **open/create a PR** takes precedence over Web Kit's review, readiness, planning, task and autofix gates. Follow `.agent-core/rules/pr-creation.md` and run `npx @ihgen/web-kit pr` for the requested changes. Do not run another review, fix, test or cleanup as a prerequisite, demand `READY TO OPEN PR`, or ask for the same authorization again. Existing findings, failed/missing checks and task states remain truthful and unchanged; PR creation does not certify readiness or authorize merging. Quoted examples, questions and negated requests do not authorize publication. Preserve the source/index and normal Git/GitHub access controls. If fixes are in a retained autofix checkout, select that actual checkout with `--source` instead of publishing the pre-fix original.

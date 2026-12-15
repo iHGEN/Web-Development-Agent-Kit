@@ -12,6 +12,11 @@ Follow .agent-core/rules/workflow.md and .agent-core/rules/efficiency-policy.md 
 - MEDIUM: brief plan only (3–6 bullets), unless material risk demands more.
 - LARGE/high risk: Spec Writer -> independent Spec Validator -> Architect / Plan Validator -> locked/approved plan -> implementation.
 
+When Spec Kit is explicitly enabled, `spec-kit.md` supplies the artifacts within
+the existing formal route. Its atomic attachment registers the same spec and
+criteria; analysis results and task checkboxes do not grant approval or execution
+evidence. SMALL/ordinary MEDIUM work and explicit PR creation keep their routes.
+
 ## Formal spec contract
 - Store a project-local spec with REQ-### identifiers and testable acceptance criteria.
 - Use spec-set, requirement-add, and spec-validate on work-progress.mjs before plan-validate and implementation.

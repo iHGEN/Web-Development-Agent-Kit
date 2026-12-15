@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 
 const EXCLUDE_DIRS = new Set([
-  ".git", ".agent-core", ".agents", "graphify-out", "node_modules", "vendor",
+  ".git", ".agent-core", ".agents", ".specify", "graphify-out", "node_modules", "vendor",
   "dist", "build", "coverage", ".next", ".cache", ".idea", ".vscode", "bin", "obj",
 ]);
 const EXTENSIONS = new Set([

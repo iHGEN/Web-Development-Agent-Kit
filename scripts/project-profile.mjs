@@ -7,7 +7,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const IGNORE_DIRS = new Set([
-  ".git", ".agents", ".agent-core", "node_modules", "vendor", "bin", "obj",
+  ".git", ".agents", ".agent-core", ".specify", "node_modules", "vendor", "bin", "obj",
   ".next", "dist", "build", "coverage", ".idea", ".vscode", ".cache", "graphify-out",
 ]);
 const ALLOWED_HIDDEN_DIRS = new Set([".github", ".devcontainer"]);
