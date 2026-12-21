@@ -1,0 +1,36 @@
+WEB KIT   /   Two-project rollover test for Mac
+
+What you need
+A signed-in local Codex desktop app and the Web Kit Agent 0.2.2 background process. Both Mac apps in this folder support Intel and Apple Silicon. They have ad hoc signatures and are not notarized. Follow your device policy if macOS blocks a launch.
+
+This is a live test. It uses your actual model quota and creates local chats. The helper creates two disposable Web Kit folders under Web Kit Rollover Tests in your home folder. Your real repositories are not test inputs. Leave other Web Kit chats idle because the normal background agent remains active for all eligible projects.
+
+1   Start the agent
+If version 0.2.2 is already running with automatic discovery, skip installation. For an older installation, open the included Install Web Kit Agent and choose Update.
+Otherwise open Install Web Kit Agent and confirm Install once. This adds a per-user login item. Reopen that installer later to see status or remove it. Wait until the agent is listening for local Codex projects.
+
+If you restart the agent or install an update during a test, start a new test with fresh chats. Existing chats may have incomplete instructions after a restart and save only a checkpoint.
+
+2   Open Web Kit Rollover Test
+Choose Quick for a smaller test. It requests a 48,000-token context window in the disposable A folder only. Codex may report a smaller usable window. Project-level configuration depends on local trust and client support. Inspect any trust prompt and confirm it names the generated folder before proceeding. Normal keeps your original window and can consume significantly more quota. You can stop if the reported window is larger than you wish to test.
+
+3   Send the control message
+Choose Open B. In Codex verify the local Project B folder, then send the prefilled message once. Use a standard local chat. Avoid new worktrees, remote sessions, or cloud tasks. Leave the B chat open and idle. The helper records B's original chat, completed turn and file contents after its reply. If the composer stays blank, the helper offers to copy the prompt after a timeout.
+
+4   Bring A to the threshold
+Choose Open A and send its prefilled message once using the same model. Both projects should remain available in Codex. If A is below half, the helper offers Copy sample. That button replaces your clipboard with a short instruction and synthetic numeric data. Paste and send it only in the ORIGINAL Project A chat. Repeat only if the helper offers another sample and you want to continue. The helper always checks reported use. A real turn may move from below 50% to above it.
+
+5   Watch the transition
+When A reaches or crosses half, let the original response finish. Do not click a link, start or select a new chat, or send a continuation yourself. Leave Codex visible. The installed agent saves the checkpoint and submits it to a new A chat. It asks macOS to show that chat after the new answer completes. Look for the unique AUTO_OK_ response. The original response and a sidebar entry by themselves do not prove navigation. Choose Yes only if Codex displayed the new chat automatically. If it stayed in the old chat choose No. If you missed the moment choose Unsure.
+
+6   Inspect the result
+PASS requires a qualifying recorded A turn, one matching checkpoint, a different A thread with one matching submitted prompt and the expected reply, the correct desktop link request, unchanged B conversation and file hashes, and your visual confirmation. The automatic check compares the initial and final states. It cannot detect temporary changes that were fully reverted or see which window is on screen.
+
+SUBMITTED BUT NOT SHOWN means the submitted continuation passed the checks but you did not see the new chat appear. SUBMITTED · DISPLAY UNCONFIRMED means you could not verify navigation. CHECK FAILED or INCOMPLETE means the evidence was insufficient or changed. Do not resend the handoff to get a passing result.
+
+If a desktop link fails, finish recording the visual result first. Then reopen Install Web Kit Agent and choose Open Chat to retry just the link. The original test result stays unchanged.
+
+Choose Show report to see RESULT.txt. The run folder also has evidence.json with identifiers, hashes and test readings. The report omits your chat transcripts. If you need help, share the verdict and readings. Redact local identifiers if you prefer.
+
+Afterward
+You may archive the test chats and remove only this run's disposable folder. Regular agent checkpoints remain in the agent's local data folder. Stopping the test does not cancel in-flight Codex work, remove the installed agent, or change global Codex settings.
