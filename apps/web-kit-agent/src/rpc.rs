@@ -24,15 +24,40 @@ pub fn binary() -> Result<PathBuf> {
     let mut dirs: Vec<PathBuf> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .filter(|d| d.is_absolute())
         .collect();
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
+        // A Finder login item has no interactive Node setup. Prefer the
+        // desktop app's own executable and matching protocol version.
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            dirs.insert(0, home.join("Applications/Codex.app/Contents/Resources"));
+        }
+        dirs.insert(
+            0,
+            PathBuf::from("/Applications/Codex.app/Contents/Resources"),
+        );
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            dirs.extend([home.join(".local/bin"), home.join(".npm-global/bin")]);
+        }
         dirs.extend(
             [
-                "/opt/homebrew/bin",
-                "/usr/local/bin",
-                "/Applications/Codex.app/Contents/Resources",
+                "/opt/Codex/resources",
+                "/opt/codex/resources",
+                "/opt/codex/bin",
             ]
             .map(PathBuf::from),
         );
+    }
+    #[cfg(windows)]
+    if let Some(home) = env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(home).join("Microsoft/WindowsApps"));
+    }
+    #[cfg(windows)]
+    if let Some(home) = env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(home).join("npm"));
     }
     for dir in dirs {
         let exe = dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
@@ -166,24 +191,55 @@ impl Server {
             }
         }
     }
-    pub fn listed(&mut self, root: &Path) -> Result<Vec<Value>> {
+    pub fn list(&mut self, root: Option<&Path>, from: i64) -> Result<Vec<Value>> {
         let mut data = vec![];
         let mut cursor = Value::Null;
-        // Do not request transcripts, archives, or other projects.
-        for _ in 0..5 {
-            let r=self.ask("thread/list",json!({"cwd":root,"archived":false,
+        for _ in 0..20 {
+            let mut params = json!({"archived":false,"modelProviders":[],
                 "sourceKinds":["vscode","appServer"],"useStateDbOnly":true,"currentAccountOnly":true,
-                "sortKey":"updated_at","limit":50,"cursor":cursor}))?;
-            let entries = r["data"].as_array().context("missing thread list")?;
-            data.extend(entries.iter().cloned());
-            cursor = r["nextCursor"].clone();
+                "sortKey":"updated_at","sortDirection":"desc","limit":50,"cursor":cursor});
+            if let Some(root) = root {
+                params["cwd"] = json!(root);
+            }
+            let mut response = self.ask("thread/list", params)?;
+            let entries = response["data"]
+                .as_array_mut()
+                .context("missing thread list")?;
+            for mut row in entries.drain(..) {
+                {
+                    let Some(stamp) = row["updatedAt"].as_i64() else {
+                        continue;
+                    };
+                    if stamp < from {
+                        return Ok(data);
+                    }
+                }
+                // Drop free text returned by the index before discovery or storage.
+                if let Some(fields) = row.as_object_mut() {
+                    fields.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "id" | "updatedAt"
+                                | "cwd"
+                                | "path"
+                                | "originator"
+                                | "source"
+                                | "threadSource"
+                                | "ephemeral"
+                                | "parentThreadId"
+                                | "forkedFromId"
+                                | "status"
+                        )
+                    });
+                }
+                data.push(row)
+            }
+            cursor = response["nextCursor"].take();
             if cursor.is_null() {
                 return Ok(data);
             }
         }
-        bail!(
-            "More than 250 local chats for this directory. Archive older chats before monitoring."
-        )
+        bail!("Too many recent chats for a complete scan. Pausing automatic continuation.")
     }
     pub fn finish(&mut self, id: &str, turn: &str) -> Result<()> {
         let end = Instant::now() + Duration::from_secs(3600);

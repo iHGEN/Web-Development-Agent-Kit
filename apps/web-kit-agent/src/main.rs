@@ -68,7 +68,18 @@ fn lock(root: &Path) -> Result<File> {
     Ok(f)
 }
 fn help() {
-    println!("Web Kit Agent 0.1 · background Codex rollover at 50%\n\n  web-kit-agent start [--no-open] [--preview] PROJECT [PROJECT ...]\n  web-kit-agent watch [--no-open] [--preview] PROJECT [PROJECT ...]\n  web-kit-agent status\n  web-kit-agent stop\n\nUse absolute paths to trusted Git roots with Web Kit installed. Start detaches. Watch stays in this terminal. --preview never submits prompts or writes checkpoints. --no-open submits without requesting a desktop window. Only new user turns after activation qualify. Stop stops monitoring after current submissions finish.")
+    println!("Web Kit Agent {} · background Codex rollover at 50%
+
+  web-kit-agent start [--no-open] [--preview] [PROJECT ...]
+  web-kit-agent auto [--no-open] [--preview]
+  web-kit-agent watch [--no-open] [--preview] [PROJECT ...]
+  web-kit-agent status
+  web-kit-agent stop
+
+The installer runs auto at login. Without paths, discover Web Kit projects from local Codex desktop activity.
+Start detaches. Auto and watch run in the foreground. Explicit paths limit watching to those project roots.
+--preview never submits prompts or writes checkpoints. --no-open skips the desktop link.
+Only new user turns qualify. Stop lets current submissions finish.",env!("CARGO_PKG_VERSION"))
 }
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -119,6 +130,12 @@ fn main() -> Result<()> {
                 "{}   ·   {mode}   ·   50% rollover",
                 style("1", "Web Kit Agent")
             );
+            if config["discovery"] == true {
+                println!(
+                    "Project discovery   ·   {}",
+                    config["connection"].as_str().unwrap_or("waiting")
+                );
+            }
             for path in config["projects"]
                 .as_array()
                 .into_iter()
@@ -200,17 +217,23 @@ fn main() -> Result<()> {
         return Ok(());
     }
     ensure!(
-        matches!(cmd, "watch" | "start"),
+        matches!(cmd, "watch" | "start" | "auto"),
         "Use --help to list commands"
     );
     let preview = args.iter().any(|s| s == "--preview");
     let no_open = args.iter().any(|s| s == "--no-open");
+    let mut explicit = false;
     let mut roots: Vec<PathBuf> = Vec::new();
     for item in args.iter().skip(1) {
         if matches!(item.as_str(), "--no-open" | "--preview") {
             continue;
         }
         ensure!(!item.starts_with('-'), "Unknown option {item}");
+        ensure!(
+            cmd != "auto",
+            "Auto discovers all eligible projects and accepts no paths"
+        );
+        explicit = true;
         match engine::check(Path::new(item)) {
             Ok(root) if !roots.contains(&root) => {
                 ensure!(
@@ -229,23 +252,22 @@ fn main() -> Result<()> {
             Err(e) => eprintln!("Ignored {item} · {e}"),
         }
     }
-    ensure!(!roots.is_empty(), "No valid Web Kit project selected");
-    let bin = rpc::binary()?;
+    // If a user gives invalid paths, never silently expand that scope to every project.
+    ensure!(
+        !explicit || !roots.is_empty(),
+        "No valid Web Kit project selected"
+    );
     let codex = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| user.join(".codex"));
-    let codex = dunce::canonicalize(&codex)
-        .context("Codex home unavailable. Sign into Codex before starting.")?;
-    ensure!(
-        !roots.iter().any(|r| codex.starts_with(r)
-            || r.starts_with(&codex)
-            || dunce::canonicalize(&bin).is_ok_and(|b| b.starts_with(r))),
-        "Keep Codex and its data outside the monitored repositories"
-    );
+    ensure!(codex.is_absolute(), "Use an absolute CODEX_HOME");
     let guard = lock(&state)?;
     if cmd == "start" {
         let mut child = Command::new(env::current_exe()?);
-        child.arg("watch").args(&roots).current_dir(&state);
+        child
+            .arg(if explicit { "watch" } else { "auto" })
+            .args(&roots)
+            .current_dir(&state);
         if preview {
             child.arg("--preview");
         }
@@ -282,8 +304,12 @@ fn main() -> Result<()> {
                 .is_some_and(|r| r["pid"] == running.id())
             {
                 println!(
-                    "Web Kit Agent started · {} project(s) · log {}",
-                    roots.len(),
+                    "Web Kit Agent started · {} · log {}",
+                    if explicit {
+                        format!("{} project(s)", roots.len())
+                    } else {
+                        "automatic discovery".into()
+                    },
                     log.display()
                 );
                 return Ok(());
@@ -295,6 +321,18 @@ fn main() -> Result<()> {
         fs::remove_file(&stop)?;
     }
     let since = now();
+    if !explicit {
+        return engine::discovery::run(state, codex, since, no_open, preview);
+    }
+    let bin = rpc::binary()?;
+    let codex = dunce::canonicalize(&codex)
+        .context("Codex home unavailable. Sign into Codex before starting.")?;
+    ensure!(
+        !roots.iter().any(|r| codex.starts_with(r)
+            || r.starts_with(&codex)
+            || dunce::canonicalize(&bin).is_ok_and(|b| b.starts_with(r))),
+        "Keep Codex and its data outside the monitored repositories"
+    );
     let mut handles = vec![];
     let observer = engine::Observer::new(&bin, &state)?;
     save(

@@ -100,6 +100,7 @@ fn parse(mut r: impl BufRead, id: &str, origin: &str, root: &Path, since: i64) -
     let mut user = String::new();
     let mut finished = false;
     let mut generated = origin == crate::rpc::NAME;
+    let mut delegated = false;
     loop {
         raw.clear();
         if r.read_until(b'\n', &mut raw)? == 0 {
@@ -157,6 +158,10 @@ fn parse(mut r: impl BufRead, id: &str, origin: &str, root: &Path, since: i64) -
             "task_started" | "turn_started" => {
                 let turn = p["turn_id"].as_str().context("no turn id")?;
                 ensure!(uuid(turn), "unknown turn format");
+                let attribution = &p["turn_attribution"];
+                delegated = !attribution["parent_turn_id"].is_null()
+                    || !attribution["initiating_agent_path"].is_null()
+                    || !p["parent_turn_id"].is_null();
                 s.turn = turn.into();
                 s.active = true;
                 s.used = 0;
@@ -208,8 +213,8 @@ fn parse(mut r: impl BufRead, id: &str, origin: &str, root: &Path, since: i64) -
             "task_complete" | "turn_complete" => {
                 ensure!(p["turn_id"] == s.turn, "wrong turn completed");
                 s.active = false;
-                if generated {
-                    // This was our injected first prompt. It is never a user instruction.
+                if generated || delegated {
+                    // Never treat a generated or delegated task as a human request.
                     generated = false;
                     continue;
                 }
@@ -402,6 +407,19 @@ mod tests {
             updated.push(b'\n');
             let snap = parse(&updated[..], THREAD, DESKTOP, &root(), 0);
             assert_eq!(snap.is_ok_and(|s| s.eligible(0)), kind == "user");
+        }
+    }
+
+    #[test]
+    fn delegated_turns_cannot_launch_an_unattended_continuation() {
+        for field in ["initiating_agent_path", "parent_turn_id"] {
+            let mut events = turn(FIRST, "automated task", 9000);
+            events[0]["payload"]["turn_attribution"] = json!({field:FIRST});
+            assert!(!snapshot(DESKTOP, &events, 0).eligible(0));
+            events.extend(turn(SECOND, "human request", 5100));
+            let out = snapshot(DESKTOP, &events, 0);
+            assert_eq!(out.original_request, "human request");
+            assert!(out.eligible(0));
         }
     }
 

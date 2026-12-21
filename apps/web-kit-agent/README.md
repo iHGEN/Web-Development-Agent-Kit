@@ -1,74 +1,58 @@
-# Web Kit Agent 0.1.0
+# Web Kit Agent 0.2.0
 
-A small Rust background process for local Codex desktop chats. You choose the folders once per run. Only Git roots with an enabled Web Kit installation qualify. The existing Web Kit CLI and ChatGPT workflows need no changes.
+## Set it up once
 
-## Start
+Extract the installer ZIP for your computer. Open **Install Web Kit Agent** and approve the installation. On macOS the same app supports Apple Silicon and Intel. On Windows choose Yes. On Linux choose Install and start.
 
-1. Open your local projects in Codex. Use the same account, local Codex home and Git worktree paths as the desktop app. Git and a compatible Codex executable must be available. Each selected repository needs at least one commit. Web Kit 1.9.0 was tested.
-2. Extract the ZIP outside the repositories. Open a terminal in the folder for your computer under `bin`. Choose `macOS-arm64` for Apple Silicon, `macOS-x64` for Intel, `Windows-x64` for Windows or `Linux-x64` for Linux.
-3. Substitute your absolute project paths in the matching command. For only one project, supply one path. Select trusted projects only. Automatic mode submits a real model request using the existing provider and can edit files.
+The installer starts the Rust agent now and at sign-in for your account. It requires no terminal commands or project paths. Reopen the same installer for status or removal. Keep a copy of it. Uninstalling preserves local checkpoints. If you ran the old manual prototype, close it before setup or sign out and back in. There is no separate editor or Electron runtime.
 
-### macOS or Linux
+| Computer | Startup mechanism | Build status |
+| --- | --- | --- |
+| macOS | Per-user LaunchAgent | Universal binary, ad hoc signed, no Developer ID notarization |
+| Windows x64 | Per-user Startup folder, hidden console | Unsigned GUI executable |
+| Linux x64 | XDG desktop autostart | Requires GTK 3 and a desktop environment |
 
-```sh
-./web-kit-agent start "/absolute/path/GameHub A" "/absolute/path/GameHub B"
-./web-kit-agent status
-```
+Your operating system may require approval or block an unsigned or unnotarized installer. Follow your device policy. On Linux you may need to allow execution in the file manager's Properties panel.
 
-### Windows PowerShell
+## Daily use
 
-```powershell
-.\web-kit-agent.exe start "C:\Projects\GameHub A" "C:\Projects\GameHub B"
-.\web-kit-agent.exe status
-```
+Open Codex and work as usual. Automatic mode covers every eligible local Web Kit project, including new ones opened later. Only use it with projects and tool configurations you trust. Continuing can use model credits and change files.
 
-4. Work normally in Codex. Only turns started after activation qualify. You can close the terminal after startup. Run `web-kit-agent status` using the same executable to see usage, last action, handoff link and local storage paths. Run `web-kit-agent stop` to stop watching after pending work finishes. The prototype installs no login item or system service.
+1. The agent looks for active local folders reported by Codex and recent desktop chat activity. It reads the optional active-workspace list, never scans your drives, and discards thread-list previews. The active folder hint varies by desktop version. A blank project may first appear when Codex records the first message.
+2. An exact root must have an enabled Web Kit installation. The agent checks the marker and six runtime files. A parent install does not enroll a child folder. A plain folder with Web Kit or a repository without commits qualifies. Git is required for Git worktrees. The helper never installs the kit or initializes a repository.
+3. Only fresh turns started after monitoring begins qualify. Opening a folder or restoring an old high-usage chat cannot directly submit a request. Local Codex desktop threads qualify, along with later user turns in continuations created by this agent. Forks, subagents, automation, CLI-origin threads and cloud-only work are excluded. A conversation's original client can differ from the client that resumed it.
+4. At 50% of the reported context window, the agent waits for the current turn to finish and the history to stabilize. Each project is independent. It stores one checkpoint for that source turn, creates a new persistent thread in its directory and submits the checkpoint. Once the new turn finishes, it asks the operating system to display the new chat in Codex. The original conversation stays intact. Other projects remain available.
+5. The agent declines additional permissions and never takes over a pending approval. A final response ending with WEB_KIT_DONE, WEB_KIT_BLOCKED or WEB_KIT_STOP saves a checkpoint only. Otherwise, a completed qualifying turn can trigger a separate request to verify what remains. The generated first turn cannot trigger a chain of automatic submissions.
 
-The Mac executables have ad hoc signatures and no Developer ID notarization. The Windows build is unsigned. If local policy blocks these builds, build from the included Rust source. Point `WEB_KIT_CODEX_BIN` at the absolute path of a compatible native Codex binary if discovery fails.
+## What is saved
 
-## Controls
+The local `.web-kit-agent` folder under your user home contains checkpoints, log files and status. A checkpoint holds the first observed request for the task, latest request and final answer, usage, working directory, model, provider, source identifiers and available Git metadata. Long text and the list of changed paths are bounded. Most earlier history and tool output are omitted. The selected provider receives the handoff. The files may contain sensitive text and remain until you delete them.
 
-| Option | Effect |
-| --- | --- |
-| `start --preview` | Track eligible chats and show readiness. Save no checkpoints and submit no prompts. |
-| `start --no-open` | Continue automatically but skip the request to display the new chat. Useful when another window has focus. |
-| `watch` | Run in the foreground for troubleshooting. Takes the same flags and paths as start. |
-| `status` | Report each project's last observed usage or rollover. Stopped processes show the last saved state. |
-| `stop` | Stop watching. Wait for the current submission to finish before restarting. |
+## If a project is missing
 
-Stop and restart to change the selected roots or mode. A restart does not replay a turn from the previous run. If you use preview first, send another message after enabling automatic mode.
+- Use a signed-in local Codex desktop app with recorded history. The agent needs a compatible Codex executable and the same local Codex home. It retries while Codex is unavailable. On macOS it first looks inside Codex.app. Custom app locations or nonstandard homes may need configuration.
+- Open the exact project root in Codex. Web Kit 1.9.0 was tested. The agent skips missing, disabled, incomplete or linked installations. Recent projects can leave the status list when idle. They return on new activity.
+- A native CLI supervisor, overlapping active roots, multiple simultaneous qualifying chats in one worktree, changes of branch or commit, and unavailable usage data can defer or suppress a handoff. After a checkout change, work continues on a fresh observed turn. No repository configuration is rewritten.
+- If a receipt says needs_review, inspect it before continuing manually. The agent avoids automatically replaying uncertain submissions. A submitted turn can run for up to an hour. Continued means the new turn completed. Verify the task result separately.
+- This prototype depends on Codex's local index and evolving history format. Large histories above 128 MiB, more than 1,000 matching recent chats, unavailable files and changed formats can prevent detection. Usage is based on the latest model call and may differ from the desktop indicator. There is no keyboard, clipboard or mouse automation.
 
-## How the 50% handoff works
+## Development and tests
 
-- A shared Codex App Server connection lists persistent, local, non-archived desktop threads for each exact selected directory. The monitor reads matching local JSONL history every two seconds when it changes. It does not take control of the original conversation.
-- The first observed model call at or above half the reported context window qualifies. The estimate uses the latest call's total tokens, never lifetime cumulative usage. The displayed value can differ from the Codex UI. A crossing is remembered during the turn. The helper waits for completion and a stable poll before acting. It never interrupts a running tool.
-- The helper rechecks the Web Kit installation, Git checkout and source turn. It stores one local JSON checkpoint for that project, thread and turn. It captures the first request observed since activation, latest request, final answer, model, provider, branch, commit and a bounded list of changed paths. It omits most conversation history, file contents and tool output. Long messages are truncated.
-- It creates a fresh persistent thread in the same directory, starts a turn with the checkpoint and waits for completion. Then it asks the OS to open the new thread using a Codex deep link. The old thread is preserved. Desktop focus and sidebar behavior depend on the installed app. No keystrokes or clipboard automation are used.
-- A generated first turn cannot trigger another immediate rollover. A later user turn can qualify. The helper treats a final response ending with `WEB_KIT_DONE`, `WEB_KIT_STOP` or `WEB_KIT_BLOCKED` as checkpoint only. Otherwise it asks the new chat to verify whether work remains. Any completed qualifying turn without a marker can consume another request.
-- The helper uses read-only access for plan and read-only sessions. File work uses workspace-write at most, with no extra writable roots or shell network access requested. Approval prompts are declined. User-configured external tools can have their own permissions. Use trusted tool configurations. A successful handoff records completion of the submitted turn. Verify the coding result separately.
-
-## Isolation and recovery
-
-Checks include the root `.agent-kit.json` identity, enable flags and six installed runtime files. A parent install never enables a nested project. Overlapping selected roots are rejected. Missing markers, changed branches or commits, active native supervisors and conflicting simultaneous turns in the same checkout can pause the helper. After committing, restart to accept the new Git state. Avoid editing the source checkout concurrently during handoff.
-
-Checkpoints and logs are stored under `.web-kit-agent` in your user home. These private local files can contain sensitive task text and paths. They remain until you remove them. The selected model provider receives the checkpoint. Keep the folder out of shared repositories. If a receipt says `needs_review`, inspect it and the original thread before continuing manually. The helper avoids repeating a submission with an uncertain outcome. A submitted turn can run for up to one hour.
-
-The history parser depends on the installed Codex version and available local thread metadata. Unknown formats, missing usage, unsupported origins, unreadable files, histories above 128 MiB and projects with over 250 matching threads can prevent automatic continuation. Cloud-only and remote projects are outside this prototype. Using the latest source from a selected repository is not a replacement for its local Web Kit install.
-
-## Live desktop acceptance check
-
-Use two disposable Git projects with Web Kit installed. Start the agent for both after opening their local Codex chats. Give B a short task, then leave it open. Work in A until the reported usage first reaches 50%. Let that turn finish. Check for one checkpoint and one fresh thread containing A's instructions, then compare B's messages and Git status with the baseline. If the desktop does not navigate, check the link printed by status. A third folder without Web Kit must be skipped even if passed to start. This last visual desktop check requires an installed, signed-in Codex app.
-
-## Reproduce the automated checks
-
-From the ZIP, change to `source/apps/web-kit-agent`. Rust 1.90 or later is required to build. The included installer snapshot in `source` supports the disposable project tests. Node 24, Git and Codex App Server are needed for those tests. The commands below use a POSIX shell.
+For the integration tests, place the included `apps/web-kit-agent` directory in a local copy of the Web Development Agent Kit 1.9.0 source tree. Its installer creates the temporary fixtures. Build from `apps/web-kit-agent` with Rust 1.90 or later. The tests use Git, Node 24 and Codex App Server. The commands below are for developers only.
 
 ```sh
 cargo build --release --locked
 cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
+node tests/login.mjs ./target/release/web-kit-agent
+node tests/discovery.mjs ./target/release/web-kit-agent
 node tests/integration.mjs ./target/release/web-kit-agent
-WK_EDIT=mcp node tests/integration.mjs ./target/release/web-kit-agent
 ```
 
-The integration suite runs real local App Server processes with a desktop-protocol test client, synthetic usage and a loopback model in a temporary home. The MCP variant adds exactly one fixture-only tool for the scoring regression. Use `WK_EDIT=native` to try the built-in patch handler on a host with a working Codex workspace sandbox. No fixture tool is registered by the Rust executable. The ZIP includes the release test logs and a status capture in `validation`.
+The three installer build scripts live in `packaging`. The Mac builder accepts the two Mac payloads in arm64 and x64 order followed by the output directory. It requires Python 3 and rcodesign. The Windows and Linux builders accept their matching payload followed by the output directory.
+
+For diagnostics, the optional executable supports start, auto, watch, status and stop. Start with no arguments detaches in discovery mode. Auto stays in the foreground for login services. Supplying explicit paths to start or watch selects only those roots. An invalid explicit list never enables global discovery. Preview mode uses --preview to disable submission and checkpoints. Use --no-open to skip the desktop navigation request.
+
+## Validation limits
+
+The release test uses a real Codex App Server with a desktop-protocol test client, controlled token counts and a loopback model inside disposable local homes. A fixture-only MCP tool can correct one scoring function. It is never installed by the agent. The active folder hint and launch services were simulated. The signed-in graphical Codex app, real provider behavior, macOS and Windows execution and actual sign-in on a personal computer were not verified here.

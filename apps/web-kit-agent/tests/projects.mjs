@@ -16,7 +16,7 @@ const root = fileURLToPath(new URL('../../../', import.meta.url))
 const installer = join(root, 'scripts', 'agent-kit.mjs')
 
 // A disposable Git project with one intentionally failing score regression.
-export function makeProject(dir, installed = true) {
+export function makeProject(dir, installed = true, git = 'committed') {
   if (
     installed &&
     ![installer, join(root, 'pack', 'runtime'), join(root, 'VERSION')].every(existsSync)
@@ -45,7 +45,7 @@ export function makeProject(dir, installed = true) {
   }
   const run = (bin, ...args) => execFileSync(bin, args, { cwd, env, windowsHide: true, timeout: 30000 })
   try {
-    run('git', 'init', '--quiet', '-b', 'main')
+    if (git !== 'none') run('git', 'init', '--quiet', '-b', 'main')
     writeFileSync(
       join(cwd, 'package.json'),
       JSON.stringify(
@@ -79,6 +79,7 @@ test('clamp the final score to zero', () => assert.equal(score([3, -9]), 0))
 `,
     )
     if (installed) run(process.execPath, installer, 'install', cwd)
+    if (git !== 'committed') return cwd
     run('git', 'add', '--', '.')
     run(
       'git',
