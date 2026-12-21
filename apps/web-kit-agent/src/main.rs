@@ -1,0 +1,333 @@
+mod engine;
+mod history;
+mod project;
+mod rpc;
+
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{IsTerminal, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tempfile::NamedTempFile;
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+fn private(path: &Path) -> Result<()> {
+    if !path.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path)?;
+    }
+    ensure!(
+        path.symlink_metadata()?.is_dir() && dunce::canonicalize(path)? == path,
+        "Agent state must be a private, non-linked directory"
+    );
+    Ok(())
+}
+fn save(path: &Path, v: &Value, create: bool) -> Result<()> {
+    let dir = path.parent().context("missing parent")?;
+    private(dir)?;
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&mut tmp, v)?;
+    tmp.write_all(b"\n")?;
+    tmp.as_file().sync_all()?;
+    if create {
+        tmp.persist_noclobber(path)?;
+    } else {
+        tmp.persist(path)?;
+    }
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+fn lock(root: &Path) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("agent.lock"))?;
+    f.try_lock()
+        .context("Web Kit Agent is already running. Use status or stop first.")?;
+    Ok(f)
+}
+fn help() {
+    println!("Web Kit Agent 0.1 · background Codex rollover at 50%\n\n  web-kit-agent start [--no-open] [--preview] PROJECT [PROJECT ...]\n  web-kit-agent watch [--no-open] [--preview] PROJECT [PROJECT ...]\n  web-kit-agent status\n  web-kit-agent stop\n\nUse absolute paths to trusted Git roots with Web Kit installed. Start detaches. Watch stays in this terminal. --preview never submits prompts or writes checkpoints. --no-open submits without requesting a desktop window. Only new user turns after activation qualify. Stop stops monitoring after current submissions finish.")
+}
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("help");
+    if matches!(cmd, "-h" | "--help" | "help") {
+        help();
+        return Ok(());
+    }
+    let user = dunce::canonicalize(
+        env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).context("No user home")?,
+    )?;
+    let state = user.join(".web-kit-agent");
+    private(&state)?;
+    let stop = state.join("stop");
+    let report = state.join("watching.json");
+    let log = state.join("agent.log");
+    if cmd == "status" {
+        let rich =
+            std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none() && !cfg!(windows);
+        let style = |color: &str, text: &str| {
+            if rich {
+                format!("\x1b[{color}m{text}\x1b[0m")
+            } else {
+                text.to_string()
+            }
+        };
+        let running = lock(&state).is_err();
+        println!(
+            "{}",
+            if running {
+                if stop.exists() {
+                    style("33", "stopping")
+                } else {
+                    style("1;32", "running")
+                }
+            } else {
+                style("33", "stopped")
+            }
+        );
+        if let Ok(bytes) = fs::read(&report) {
+            let config: Value = serde_json::from_slice(&bytes)?;
+            let mode = if config["preview"] == true {
+                "Preview"
+            } else {
+                "Automatic"
+            };
+            println!(
+                "{}   ·   {mode}   ·   50% rollover",
+                style("1", "Web Kit Agent")
+            );
+            for path in config["projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let dir = Path::new(path);
+                println!("\n{}", style("1", path));
+                if project::validate(dir).is_err() {
+                    println!("  Ignored   Web Kit unavailable");
+                    continue;
+                }
+                if project::has_supervisor(dir) {
+                    println!("  Paused   CLI supervisor active");
+                    continue;
+                }
+                let p = state.join("progress").join(engine::key(dir));
+                if let Some(row) = fs::read(&p)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .filter(|r| r["updated"].as_i64() > config["start_ms"].as_i64())
+                {
+                    let used = row["used"].as_u64().unwrap_or(0);
+                    let capacity = row["capacity"].as_u64().unwrap_or(0);
+                    let text = if capacity > 0 {
+                        format!(
+                            "{:.2}%   {used} / {capacity} tokens",
+                            100.0 * used as f64 / capacity as f64
+                        )
+                    } else {
+                        "Usage unknown".into()
+                    };
+                    let status = row["status"].as_str().unwrap_or("unknown");
+                    let color = if status == "continued" {
+                        "32"
+                    } else if status == "observed" {
+                        "36"
+                    } else {
+                        "33"
+                    };
+                    if capacity > 0 {
+                        let n =
+                            (u128::from(used.min(capacity)) * 20 / u128::from(capacity)) as usize;
+                        let bar = if rich {
+                            format!(
+                                "{}{}",
+                                style(color, &"━".repeat(n)),
+                                style("90", &"━".repeat(20 - n))
+                            )
+                        } else {
+                            format!("[{}{}]", "#".repeat(n), "-".repeat(20 - n))
+                        };
+                        println!("  {bar}  {text}   ·   {}", style(color, status));
+                    } else {
+                        println!("  {text}   ·   {}", style(color, status));
+                    }
+                    if let Some(tid) = row["new_thread"].as_str().filter(|s| history::uuid(s)) {
+                        println!("  {}", style("34", &format!("codex://threads/{tid}")))
+                    }
+                } else {
+                    println!("  Waiting for a new Codex desktop turn")
+                }
+            }
+        }
+        println!(
+            "\nCheckpoints   {}\nLog           {}",
+            state.join("checkpoints").display(),
+            log.display()
+        );
+        return Ok(());
+    }
+    if cmd == "stop" {
+        if lock(&state).is_ok() {
+            println!("Already stopped");
+            return Ok(());
+        }
+        save(&stop, &json!(now()), false)?;
+        println!("Stop requested. In-flight work will finish.");
+        return Ok(());
+    }
+    ensure!(
+        matches!(cmd, "watch" | "start"),
+        "Use --help to list commands"
+    );
+    let preview = args.iter().any(|s| s == "--preview");
+    let no_open = args.iter().any(|s| s == "--no-open");
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for item in args.iter().skip(1) {
+        if matches!(item.as_str(), "--no-open" | "--preview") {
+            continue;
+        }
+        ensure!(!item.starts_with('-'), "Unknown option {item}");
+        match engine::check(Path::new(item)) {
+            Ok(root) if !roots.contains(&root) => {
+                ensure!(
+                    !state.starts_with(&root) && !root.starts_with(&state),
+                    "Project overlaps agent state"
+                );
+                ensure!(
+                    roots
+                        .iter()
+                        .all(|p| !p.starts_with(&root) && !root.starts_with(p)),
+                    "Overlapping project roots are not supported"
+                );
+                roots.push(root)
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("Ignored {item} · {e}"),
+        }
+    }
+    ensure!(!roots.is_empty(), "No valid Web Kit project selected");
+    let bin = rpc::binary()?;
+    let codex = env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user.join(".codex"));
+    let codex = dunce::canonicalize(&codex)
+        .context("Codex home unavailable. Sign into Codex before starting.")?;
+    ensure!(
+        !roots.iter().any(|r| codex.starts_with(r)
+            || r.starts_with(&codex)
+            || dunce::canonicalize(&bin).is_ok_and(|b| b.starts_with(r))),
+        "Keep Codex and its data outside the monitored repositories"
+    );
+    let guard = lock(&state)?;
+    if cmd == "start" {
+        let mut child = Command::new(env::current_exe()?);
+        child.arg("watch").args(&roots).current_dir(&state);
+        if preview {
+            child.arg("--preview");
+        }
+        if no_open {
+            child.arg("--no-open");
+        }
+        let out = OpenOptions::new().append(true).create(true).open(&log)?;
+        child
+            .stdin(Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            child.creation_flags(0x0800_0000);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            child.process_group(0);
+        }
+        drop(guard);
+        let mut running = child.spawn()?;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            ensure!(
+                running.try_wait()?.is_none(),
+                "Startup failed. See {}",
+                log.display()
+            );
+            if fs::read(&report)
+                .ok()
+                .and_then(|d| serde_json::from_slice::<Value>(&d).ok())
+                .is_some_and(|r| r["pid"] == running.id())
+            {
+                println!(
+                    "Web Kit Agent started · {} project(s) · log {}",
+                    roots.len(),
+                    log.display()
+                );
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Startup not confirmed. See {}", log.display());
+    }
+    if stop.exists() {
+        fs::remove_file(&stop)?;
+    }
+    let since = now();
+    let mut handles = vec![];
+    let observer = engine::Observer::new(&bin, &state)?;
+    save(
+        &report,
+        &json!({"pid":std::process::id(),"projects":roots,"start_ms":since,"preview":preview,"no_open":no_open}),
+        false,
+    )?;
+    for root in roots {
+        let cfg = engine::Session {
+            root,
+            state: state.clone(),
+            codex: codex.clone(),
+            bin: bin.clone(),
+            since,
+            no_open,
+            preview,
+        };
+        let reader = observer.clone();
+        handles.push(std::thread::spawn(move || {
+            if let Err(e) = engine::watch(cfg, reader) {
+                eprintln!("Observer stopped: {e:#}");
+                false
+            } else {
+                true
+            }
+        }));
+    }
+    drop(observer);
+    let mut ok = true;
+    for h in handles {
+        ok &= h.join().unwrap_or(false)
+    }
+    ensure!(ok, "One or more project observers stopped");
+    drop(guard);
+    Ok(())
+}
