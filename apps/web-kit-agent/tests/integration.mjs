@@ -116,7 +116,7 @@ try {
   assert.ok(!status.includes(plain))
   assert.equal(spawnSync(bin, ['start', alpha], { env }).status, 1)
   const aText =
-    'ALPHA_ONLY Fix score(points). Continue with the final clamp in score.mjs. Preserve negative intermediate totals.'
+    'WEB_KIT_NEW_TASK\nALPHA_ONLY Fix score(points). Continue with the final clamp in score.mjs. Preserve negative intermediate totals.'
   await Promise.all([
     model.turn(a, aText, 4749, 'Investigated the failure. Next, implement the final clamp.'),
     model.turn(b, 'BETA_SECRET leave this project as-is', 2850, 'Still below threshold.'),

@@ -1,4 +1,5 @@
 pub mod discovery;
+mod worktree;
 use crate::{
     history::{self, Snapshot},
     now, project,
@@ -57,7 +58,7 @@ fn millis(t: SystemTime) -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
-fn git(root: &Path, cmd: &[&str]) -> Result<String> {
+fn git_command(root: &Path) -> Command {
     let mut git = Command::new("git");
     git.current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -68,14 +69,16 @@ fn git(root: &Path, cmd: &[&str]) -> Result<String> {
             "core.fsmonitor=false",
             "-c",
             "core.untrackedCache=false",
-        ])
-        .args(cmd);
+        ]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         git.creation_flags(0x0800_0000);
     }
-    let out = git.output().context("run Git")?;
+    git
+}
+fn git(root: &Path, cmd: &[&str]) -> Result<String> {
+    let out = git_command(root).args(cmd).output().context("run Git")?;
     ensure!(
         out.status.success(),
         "Git command failed in {}",
@@ -376,6 +379,15 @@ impl Session {
     fn inherit(&self, s: &mut Snapshot, base: &Checkout) -> Result<()> {
         let link: Value =
             serde_json::from_slice(&fs::read(self.state.join("links").join(&s.thread))?)?;
+        if s.new_task {
+            // Even an explicit reset must be a fresh human turn in this chat.
+            let generated = link.as_str().or_else(|| link["turn"].as_str());
+            ensure!(
+                generated.is_some_and(|id| history::uuid(id) && id != s.turn),
+                "Missing or invalid continuation link"
+            );
+            return Ok(());
+        }
         // Older releases only stored the generated turn ID. There is no
         // verifiable history to forward for those conversations.
         if let Some(generated) = link.as_str() {
@@ -439,6 +451,13 @@ fn prompt(checkpoint: &Value) -> String {
 }
 fn handoff(cfg: &Session, base: &Checkout, observer: &Observer, s: &Snapshot) -> Result<()> {
     cfg.guard(base)?;
+    // A second edit to an already-dirty path need not change the status
+    // letters. Keep a bounded content and index fingerprint in memory only.
+    let before = if base.git && !s.checkpoint_only && !cfg.preview {
+        Some(worktree::fingerprint(&cfg.root))
+    } else {
+        None
+    };
     let changes = changed_paths(&cfg.root, base)?;
     let file = cfg.record(s);
     let checkpoint = json!({"schema":1,"project":cfg.root,"checkout":base,"context_threshold":50,
@@ -457,6 +476,11 @@ fn handoff(cfg: &Session, base: &Checkout, observer: &Observer, s: &Snapshot) ->
     let result = (|| -> Result<()> {
         if s.checkpoint_only {
             receipt["status"] = json!("checkpoint_only");
+            return Ok(());
+        }
+        if let Some(Err(reason)) = &before {
+            receipt["status"] = json!("checkpoint_only");
+            receipt["reason"] = json!(format!("Could not verify worktree: {reason}"));
             return Ok(());
         }
         ensure!(
@@ -573,10 +597,13 @@ fn handoff(cfg: &Session, base: &Checkout, observer: &Observer, s: &Snapshot) ->
             &again == s && again.eligible(cfg.since),
             "source turn or its instructions changed"
         );
-        ensure!(
-            changes == changed_paths(&cfg.root, base)?,
-            "worktree changed before continuation"
-        );
+        if let Some(Ok(expected)) = before {
+            ensure!(
+                changes == changed_paths(&cfg.root, base)?
+                    && expected == worktree::fingerprint(&cfg.root)?,
+                "worktree changed before continuation"
+            );
+        }
         cfg.guard(base)?;
         receipt["status"] = json!("submitting");
         save(&file, &receipt, false)?;
@@ -633,6 +660,8 @@ fn handoff(cfg: &Session, base: &Checkout, observer: &Observer, s: &Snapshot) ->
     cfg.progress(
         if receipt["navigation_error"].is_string() {
             "Continued · open failed · use the link below"
+        } else if receipt["reason"].is_string() {
+            "Checkpoint only · unable to verify file changes"
         } else if s.requests_incomplete {
             "Checkpoint only · incomplete instructions"
         } else {

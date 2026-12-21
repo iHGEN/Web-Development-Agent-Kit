@@ -1,6 +1,6 @@
 # Two-project acceptance test
 
-The Mac application requires Web Kit Agent 0.2.1. It creates two isolated Web Kit projects, opens their initial local composers through desktop links, then observes the unmodified installed agent. It does not call thread/start or turn/start. Initial messages and optional synthetic context samples are sent by the user in the desktop client. Only Web Kit Agent submits the continuation. Read START-HERE.txt for the test flow and limits.
+The Mac application requires Web Kit Agent 0.2.2. It creates two isolated Web Kit projects, opens their initial local composers through desktop links, then observes the unmodified installed agent. It does not call thread/start or turn/start. Initial messages and optional synthetic context samples are sent by the user in the desktop client. Only Web Kit Agent submits the continuation. Read START-HERE.txt for the test flow and limits.
 
 The automatic verdict is based on the persisted original turn, its reported usage, the checkpoint JSON, a new persistent thread in the same project, exact submitted checkpoint content, final answer marker, open request and B's baseline fingerprints. It is followed by a human display check and another control comparison. The backend check is distinct from a visual check. A successful backend test alone never yields PASS.
 

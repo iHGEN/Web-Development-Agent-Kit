@@ -1,7 +1,7 @@
 // Sign-in can happen long before the user opens Codex. This uses no live
 // desktop, login registry, or account. Only a temporary home is changed.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
@@ -10,6 +10,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -52,9 +53,47 @@ const records = () => {
 }
 let client
 try {
+  // A failed lock open cannot prove that another process owns the agent.
+  const lock = join(state, 'agent.lock')
+  mkdirSync(lock, { recursive: true })
+  try {
+    for (const verb of ['status', 'stop']) {
+      const result = spawnSync(bin, [verb], { env, cwd: home, encoding: 'utf8', timeout: 14000 })
+      assert.equal(result.status, 1)
+      assert.match(result.stderr, /agent\.lock/)
+      assert.doesNotMatch(result.stdout, /running|stopping|Stop requested/)
+    }
+    assert.equal(existsSync(join(state, 'stop')), false)
+  } finally {
+    rmSync(lock, { recursive: true, force: true })
+  }
+  console.log('PASS status and stop reject unusable agent lock files')
+
+  // The installer reads the first status line to safely update or remove a
+  // running agent. A damaged optional display report must not disable it.
+  const report = join(state, 'watching.json')
+  for (const invalid of ['{', 'null', '{}']) {
+    writeFileSync(report, invalid)
+    assert.match(run('status'), /^stopped\n.*watching\.json/)
+  }
+  assert.match(run('stop'), /^Already stopped/)
   run('start', '--no-open')
   assert.equal(existsSync(codex), false)
   assert.match(run('status'), /^running[\s\S]*waiting for Codex/)
+  const valid = readFileSync(report)
+  assert.ok(run('status').includes(JSON.parse(valid).version))
+  const thread = '80000000-0000-4000-8000-000000000001'
+  const pending = join(state, 'pending-links')
+  mkdirSync(pending)
+  writeFileSync(join(pending, thread), JSON.stringify({ thread, project: home, saved_ms: Date.now() }))
+  writeFileSync(report, '{')
+  const degraded = run('status')
+  assert.match(degraded, /^running\n.*watching\.json/)
+  assert.ok(degraded.includes('codex://threads/' + thread))
+  assert.ok(run('pending-link').startsWith(thread))
+  rmSync(pending, { recursive: true })
+  writeFileSync(report, valid)
+  console.log('PASS damaged status reports preserve worker state and do not prevent starting')
   console.log('PASS started at login without a Codex home, without creating one')
   client = await fixture(codex)
   const folder = makeProject(join(dir, 'New Web Kit folder'), true, 'none')

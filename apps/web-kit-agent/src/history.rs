@@ -65,6 +65,7 @@ pub struct Snapshot {
     // Only the complete ordered list can support automatic continuation.
     pub user_requests: Vec<String>,
     pub requests_incomplete: bool,
+    pub new_task: bool,
     pub latest_result: String,
     pub checkpoint_only: bool,
     pub used: u64,
@@ -166,6 +167,7 @@ fn parse(mut r: impl BufRead, id: &str, origin: &str, root: &Path, since: i64) -
     let mut finished = false;
     let mut generated = origin == crate::rpc::NAME;
     let mut delegated = false;
+    let mut first_input = false;
     loop {
         raw.clear();
         if r.read_until(b'\n', &mut raw)? == 0 {
@@ -220,6 +222,32 @@ fn parse(mut r: impl BufRead, id: &str, origin: &str, root: &Path, since: i64) -
             continue;
         }
         let event = p["type"].as_str().unwrap_or("");
+        // Only the first input of a new, monitored human turn can start a
+        // separate task. Tool output, quoted text and mid-turn steering cannot.
+        if first_input && s.active && !generated && !delegated && s.time_ms >= since {
+            let is_item = event == "item_completed" && p["item"]["type"] == "UserMessage";
+            let is_input = event == "user_message" && p["turn_id"].is_null()
+                || (is_item || event == "user_message") && p["turn_id"] == s.turn;
+            if is_input {
+                first_input = false;
+                let text = if is_item {
+                    p.pointer("/item/content/0/text").and_then(Value::as_str)
+                } else {
+                    p["message"].as_str()
+                };
+                if text
+                    .and_then(|t| t.split_once('\n'))
+                    .is_some_and(|(tag, task)| {
+                        tag.trim_end_matches('\r') == "WEB_KIT_NEW_TASK" && !task.trim().is_empty()
+                    })
+                {
+                    s.new_task = true;
+                    s.requests_incomplete = false;
+                    s.user_requests.clear();
+                    s.original_request.clear();
+                }
+            }
+        }
         match event {
             "task_started" | "turn_started" => {
                 if s.active && s.time_ms >= since && !generated && !delegated {
@@ -237,6 +265,13 @@ fn parse(mut r: impl BufRead, id: &str, origin: &str, root: &Path, since: i64) -
                 s.capacity = 0;
                 s.completed_ms = 0;
                 s.time_ms = when(&v)?;
+                first_input = true;
+                if s.time_ms < since && !generated && !delegated {
+                    // The previous instructions are outside the authorized
+                    // observation period. Never forward them, or guess that
+                    // a later "continue" grants an unrestricted new task.
+                    s.requests_incomplete = true;
+                }
                 s.latest_result.clear();
                 s.checkpoint_only = false;
                 s.latest_request.clear();
@@ -445,7 +480,38 @@ mod tests {
             assert_eq!(next.original_request, "User follow-up");
             assert_eq!(next.latest_request, next.original_request);
             assert_eq!(next.user_requests, ["User follow-up"]);
+            assert_eq!(next.requests_incomplete, origin == DESKTOP);
+            assert_eq!(next.checkpoint_only, origin == DESKTOP);
         }
+    }
+
+    #[test]
+    fn only_an_explicit_first_message_can_reset_missing_scope() {
+        for invalid in [
+            "Continue",
+            "WEB_KIT_NEW_TASK",
+            "Quote WEB_KIT_NEW_TASK\nDo work.",
+            "WEB_KIT_NEW_TASK\n  ",
+        ] {
+            let mut events = turn(FIRST, "Private prior scope", 3000);
+            events.extend(turn(SECOND, invalid, 5000));
+            let s = snapshot(DESKTOP, &events, 2500);
+            assert!(s.checkpoint_only && s.requests_incomplete && !s.new_task);
+        }
+        let task = "WEB_KIT_NEW_TASK\r\nReview only";
+        let mut events = turn(FIRST, "Prior scope", 3000);
+        let mut second = turn(SECOND, "Continue", 5000);
+        let mut steering = second[2].clone();
+        steering["payload"]["message"] = json!(task);
+        second.insert(3, steering);
+        events.extend(second);
+        let s = snapshot(DESKTOP, &events, 2500);
+        assert!(s.checkpoint_only && !s.new_task);
+        let mut events = turn(FIRST, "Prior scope", 3000);
+        events.extend(turn(SECOND, task, 5000));
+        let s = snapshot(DESKTOP, &events, 2500);
+        assert!(s.new_task && !s.checkpoint_only);
+        assert_eq!(s.user_requests, [task]);
     }
 
     #[test]

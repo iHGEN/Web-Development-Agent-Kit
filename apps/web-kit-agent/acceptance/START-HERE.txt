@@ -1,13 +1,15 @@
 WEB KIT   /   Two-project rollover test for Mac
 
 What you need
-A signed-in local Codex desktop app and the Web Kit Agent 0.2.1 background process. Both Mac apps in this folder support Intel and Apple Silicon. They have ad hoc signatures and are not notarized. Follow your device policy if macOS blocks a launch.
+A signed-in local Codex desktop app and the Web Kit Agent 0.2.2 background process. Both Mac apps in this folder support Intel and Apple Silicon. They have ad hoc signatures and are not notarized. Follow your device policy if macOS blocks a launch.
 
 This is a live test. It uses your actual model quota and creates local chats. The helper creates two disposable Web Kit folders under Web Kit Rollover Tests in your home folder. Your real repositories are not test inputs. Leave other Web Kit chats idle because the normal background agent remains active for all eligible projects.
 
 1   Start the agent
-If version 0.2.1 is already running with automatic discovery, skip installation. For an older installation, open the included Install Web Kit Agent and choose Update.
+If version 0.2.2 is already running with automatic discovery, skip installation. For an older installation, open the included Install Web Kit Agent and choose Update.
 Otherwise open Install Web Kit Agent and confirm Install once. This adds a per-user login item. Reopen that installer later to see status or remove it. Wait until the agent is listening for local Codex projects.
+
+If you restart the agent or install an update during a test, start a new test with fresh chats. Existing chats may have incomplete instructions after a restart and save only a checkpoint.
 
 2   Open Web Kit Rollover Test
 Choose Quick for a smaller test. It requests a 48,000-token context window in the disposable A folder only. Codex may report a smaller usable window. Project-level configuration depends on local trust and client support. Inspect any trust prompt and confirm it names the generated folder before proceeding. Normal keeps your original window and can consume significantly more quota. You can stop if the reported window is larger than you wish to test.

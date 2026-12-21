@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -56,16 +56,38 @@ fn save(path: &Path, v: &Value, create: bool) -> Result<()> {
     }
     Ok(())
 }
-fn lock(root: &Path) -> Result<File> {
+// None means a worker owns the lock. Other I/O failures do not establish
+// whether it is safe for the installer to stop, update or remove the agent.
+fn try_lock_agent(root: &Path) -> Result<Option<File>> {
+    let path = root.join("agent.lock");
     let f = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join("agent.lock"))?;
-    f.try_lock()
-        .context("Web Kit Agent is already running. Use status or stop first.")?;
-    Ok(f)
+        .open(&path)
+        .with_context(|| format!("Cannot open {}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("Cannot lock {}", path.display()))
+        }
+    }
+}
+
+fn status_report(path: &Path) -> Result<Option<Value>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let report: Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        report["projects"].is_array() && report["start_ms"].is_i64(),
+        "Missing project or startup information"
+    );
+    Ok(Some(report))
 }
 // Failed URL dispatches remain independently recoverable even after a project
 // leaves discovery. A retry never initializes App Server or submits a turn.
@@ -171,11 +193,11 @@ fn main() -> Result<()> {
                 text.to_string()
             }
         };
-        let running = lock(&state).is_err();
+        let running = try_lock_agent(&state)?.is_none();
         println!(
             "{}",
             if running {
-                if stop.exists() {
+                if stop.try_exists()? {
                     style("33", "stopping")
                 } else {
                     style("1;32", "running")
@@ -184,8 +206,16 @@ fn main() -> Result<()> {
                 style("33", "stopped")
             }
         );
-        if let Ok(bytes) = fs::read(&report) {
-            let config: Value = serde_json::from_slice(&bytes)?;
+        // Status is also the installer's lifecycle check. Preserve its first
+        // line even if the optional project display cannot be loaded.
+        let config = status_report(&report).unwrap_or_else(|error| {
+            println!("Project details unavailable · watching.json · {error}");
+            None
+        });
+        if let Ok(Some((id, root))) = pending_link(&state, None) {
+            println!("Open failed · {root}\n  codex://threads/{id}");
+        }
+        if let Some(config) = config {
             let mode = if config["preview"] == true {
                 "Preview"
             } else {
@@ -201,9 +231,6 @@ fn main() -> Result<()> {
                     "Project discovery   ·   {}",
                     config["connection"].as_str().unwrap_or("waiting")
                 );
-            }
-            if let Ok(Some((id, root))) = pending_link(&state, None) {
-                println!("Open failed · {root}\n  codex://threads/{id}");
             }
             for path in config["projects"]
                 .as_array()
@@ -277,7 +304,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if cmd == "stop" {
-        if lock(&state).is_ok() {
+        if try_lock_agent(&state)?.is_some() {
             println!("Already stopped");
             return Ok(());
         }
@@ -330,7 +357,8 @@ fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| user.join(".codex"));
     ensure!(codex.is_absolute(), "Use an absolute CODEX_HOME");
-    let guard = lock(&state)?;
+    let guard = try_lock_agent(&state)?
+        .context("Web Kit Agent is already running. Use status or stop first.")?;
     if cmd == "start" {
         let mut child = Command::new(env::current_exe()?);
         child

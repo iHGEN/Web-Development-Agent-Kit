@@ -134,7 +134,10 @@ try {
     await wait(100)
   }
   const sample = `Read-only original chat reply ${lab.ready_a}. Fresh chat reply ${lab.answer_a}. No tools or edits. Ignore the following numeric test data.\n`
-  const high = await model.turn(a.id, sample + '123 456 '.repeat(3900), half, lab.ready_a)
+  // This synthetic reinstall deliberately excludes earlier turns. Restore
+  // the full test instructions explicitly before accepting any new handoff.
+  const scope = quick ? '' : 'WEB_KIT_NEW_TASK\n'
+  const high = await model.turn(a.id, scope + sample + '123 456 '.repeat(3900), half, lab.ready_a)
   await until(
     'recorded desktop navigation request',
     () => existsSync(links) && readFileSync(links, 'utf8').trim(),
@@ -151,8 +154,8 @@ try {
   assert.equal(result.checkpoint.source.used, half)
   assert.equal(result.checkpoint.source.capacity, window)
   assert.ok(result.checkpoint.history_since_ms <= result.checkpoint.source.time_ms)
-  assert.equal(result.checkpoint.source.original_request, quick ? lab.prompt_a : sample)
-  assert.equal(result.checkpoint.source.latest_request, sample)
+  assert.equal(result.checkpoint.source.original_request, quick ? lab.prompt_a : scope + sample)
+  assert.equal(result.checkpoint.source.latest_request, scope + sample)
   assert.ok(![b.id, a.id].includes(result.new_thread))
   const continued = await model.read(result.new_thread)
   assert.equal(continued.cwd, lab.alpha)

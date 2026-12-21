@@ -1,10 +1,10 @@
-# Web Kit Agent 0.2.1
+# Web Kit Agent 0.2.2
 
 ## Set it up once
 
 Extract the installer ZIP for your computer. Open **Install Web Kit Agent** and approve the installation. On macOS the same app supports Apple Silicon and Intel. On Windows choose Yes. On Linux choose Install and start.
 
-If you installed a previous build, open the new installer and select **Update**. Check that the running agent reports version 0.2.1. The installer starts the Rust agent now and at sign-in for your account. It requires no terminal commands or project paths. Reopen the same installer for status or removal. Keep a copy of it. Uninstalling preserves local checkpoints. If you ran the old manual prototype, close it before setup or sign out and back in. There is no separate editor or Electron runtime.
+If you installed a previous build, open the new installer and select **Update**. Check that the running agent reports version 0.2.2. The installer starts the Rust agent now and at sign-in for your account. It requires no terminal commands or project paths. Reopen the same installer for status or removal. Keep a copy of it. Uninstalling preserves local checkpoints. If you ran the old manual prototype, close it before setup or sign out and back in. There is no separate editor or Electron runtime.
 
 | Computer | Startup mechanism | Build status |
 | --- | --- | --- |
@@ -23,6 +23,16 @@ Open Codex and work as usual. Automatic mode covers every eligible local Web Kit
 3. Only fresh turns started after monitoring begins qualify. Opening a folder or restoring an old high-usage chat cannot directly submit a request. Local Codex desktop threads qualify, along with later user turns in continuations created by this agent. Forks, subagents, automation, CLI-origin threads and cloud-only work are excluded. A conversation's original client can differ from the client that resumed it.
 4. At or above 50% of the reported context window, the agent waits for the current turn to finish and the history to stabilize. Each project is independent. It stores one checkpoint for that source turn, creates a new persistent thread in its directory and submits the checkpoint. Once the new turn finishes, it asks the operating system to display the new chat in Codex. The original conversation stays intact. Other projects remain available. In a Git repository with commits, the source thread’s recorded branch and commit must match the current checkout before a handoff. Missing or conflicting Git metadata pauses automatic continuation.
 5. The agent declines additional permissions and never takes over a pending approval. A final response ending with WEB_KIT_DONE, WEB_KIT_BLOCKED or WEB_KIT_STOP saves a checkpoint only. Otherwise, a completed qualifying turn can trigger a separate request to verify what remains. The generated first turn cannot trigger a chain of automatic submissions.
+
+## Continuing an existing conversation
+
+Start a new local Codex chat for automatic rollover. A fresh chat needs no special prompt. When a conversation predates monitoring or includes turns the agent missed during a restart, earlier instructions may be missing. At the threshold, the agent saves only a checkpoint. It does not send an ambiguous follow-up such as “Continue” without those instructions.
+
+To start independent work in that same chat, put `WEB_KIT_NEW_TASK` on the first line of a new user message and write the complete new request, including its constraints, on the next lines. This explicitly starts a separate task and discards the earlier request list for rollover. It does not carry parent instructions into the new task.
+
+## Worktree checks
+
+Before submitting a Git handoff, the agent compares the branch, commit, staged object IDs and contents of changed files, including untracked files. A change during setup cancels the submission. The comparison remains local. The fingerprint and file contents are never included in the checkpoint. If a reliable baseline cannot be obtained, the agent saves only a checkpoint. This includes unresolved conflicts, dirty submodules and changes exceeding 4,096 paths, 2 MiB of status output or 128 MiB of dirty file content. The comparison excludes Git-ignored files and does not apply to folders outside Git.
 
 ## What is saved
 
@@ -51,6 +61,9 @@ node tests/login.mjs ./target/release/web-kit-agent
 node tests/discovery.mjs ./target/release/web-kit-agent
 node tests/integration.mjs ./target/release/web-kit-agent
 node tests/handoff-scope.mjs ./target/release/web-kit-agent
+node tests/restart.mjs ./target/release/web-kit-agent
+# POSIX only
+node tests/worktree.mjs ./target/release/web-kit-agent
 ```
 
 The three installer build scripts live in `packaging`. The Mac builder accepts the two Mac payloads in arm64 and x64 order followed by the output directory. It requires Python 3 and rcodesign. The Windows and Linux builders accept their matching payload followed by the output directory.
