@@ -31,8 +31,8 @@ fn dialog(msg: &str, choices: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
 fn open(target: &str) -> Result<()> {
-    ensure!(Command::new("/usr/bin/open").arg(target).status()?.success(),"macOS could not open this destination. Check that your signed-in desktop app handles Codex links.");
-    Ok(())
+    rpc::mac_open(target, false)
+        .context("macOS could not open this destination. Check that your signed-in desktop app handles Codex links.")
 }
 fn copy(text: &str) -> Result<()> {
     let mut c = Command::new("/usr/bin/pbcopy")

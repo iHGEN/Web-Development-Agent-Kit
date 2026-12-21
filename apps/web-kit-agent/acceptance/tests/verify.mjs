@@ -11,6 +11,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -43,9 +44,9 @@ const links = join(home, 'opened-links')
 const env = { ...model.env, HOME: home, USERPROFILE: home, PATH: install + delimiter + model.env.PATH }
 mkdirSync(install, { recursive: true })
 copyFileSync(binary, agent)
-writeFileSync(join(install, 'xdg-open'), '#!/bin/sh\nprintf "%s\\n" "$1" >> "$HOME/opened-links"\n', {
-  mode: 0o755,
-})
+const launcher = join(install, 'xdg-open')
+const recordingLauncher = '#!/bin/sh\nprintf "%s\\n" "$1" >> "$HOME/opened-links"\n'
+writeFileSync(launcher, recordingLauncher, { mode: 0o755 })
 
 const invoke = (exe, ...args) =>
   execFileSync(exe, args, {
@@ -125,7 +126,15 @@ try {
   assert.equal(existsSync(links), false)
   console.log(`PASS ${half - 1}/${window} requests more context with no handoff or link`)
 
-  const high = await model.turn(a.id, lab.prompt_a, half, lab.ready_a)
+  if (!quick) {
+    // Renew discovery's history boundary without sleeping through a full
+    // idle interval. No bytes in the disposable installation change.
+    const now = new Date()
+    utimesSync(join(lab.alpha, '.agent-kit.json'), now, now)
+    await wait(100)
+  }
+  const sample = `Read-only original chat reply ${lab.ready_a}. Fresh chat reply ${lab.answer_a}. No tools or edits. Ignore the following numeric test data.\n`
+  const high = await model.turn(a.id, sample + '123 456 '.repeat(3900), half, lab.ready_a)
   await until(
     'recorded desktop navigation request',
     () => existsSync(links) && readFileSync(links, 'utf8').trim(),
@@ -141,6 +150,9 @@ try {
   assert.equal(result.checkpoint.source.turn, high.id)
   assert.equal(result.checkpoint.source.used, half)
   assert.equal(result.checkpoint.source.capacity, window)
+  assert.ok(result.checkpoint.history_since_ms <= result.checkpoint.source.time_ms)
+  assert.equal(result.checkpoint.source.original_request, quick ? lab.prompt_a : sample)
+  assert.equal(result.checkpoint.source.latest_request, sample)
   assert.ok(![b.id, a.id].includes(result.new_thread))
   const continued = await model.read(result.new_thread)
   assert.equal(continued.cwd, lab.alpha)
@@ -179,6 +191,11 @@ try {
     ['a receipt naming the old turn as the new submission', { ...result, new_turn: high.id }],
     ['a below-threshold receipt conflicting with A history', below],
     ['a receipt missing a desktop open request', { ...result, open_requested: false }],
+    ['a contradictory navigation receipt', { ...result, navigation_error: 'dispatch failed' }],
+    ['a history start after the trigger', {
+      ...result,
+      checkpoint: { ...result.checkpoint, history_since_ms: result.checkpoint.source.time_ms + 1 },
+    }],
     ['a link targeting the wrong project', { ...result, url: 'codex://threads/' + b.id }],
   ]) {
     try {
@@ -204,6 +221,56 @@ try {
   await until('new B turn', () => status().includes('2950 / 9500'))
   request('check', lab.base, 'fail')
   console.log('PASS rejected an additional B turn')
+
+  // Exercise a real nonzero launcher exit on another pair of disposable
+  // projects. Losing navigation must never prompt a second submission.
+  writeFileSync(launcher, '#!/bin/sh\nexit 17\n')
+  const rejected = verify('prepare', template)
+  run.answer = rejected.answer_a
+  const secondB = await model.start(rejected.beta)
+  await model.turn(secondB.id, rejected.prompt_b, 2900, rejected.answer_b)
+  await until('second control', () => status().includes('2900 / 9500'))
+  request('baseline', rejected.base, 'ok')
+  const secondA = await model.start(rejected.alpha)
+  const next = model.calls.length
+  await model.turn(secondA.id, rejected.prompt_a, 4750, rejected.ready_a)
+  const failedLink = () => receipts()
+    .map((file) => JSON.parse(readFileSync(file)))
+    .find((receipt) => receipt.checkpoint.project === rejected.alpha)
+  await until('submitted turn despite failed navigation', () => failedLink()?.status === 'continued')
+  const rejectedResult = failedLink()
+  assert.equal(rejectedResult.open_requested, false)
+  assert.match(rejectedResult.navigation_error, /17/)
+  assert.equal(rejectedResult.url, 'codex://threads/' + rejectedResult.new_thread)
+  const report = request('check', rejected.base, 'fail')
+  assert.equal(report.project_a.open_requested, false)
+  assert.ok(report.detail.includes(rejectedResult.url))
+  await wait(2300)
+  assert.equal(model.calls.length, next + 2)
+  assert.equal(receipts().length, 2)
+  assert.equal((await model.read(rejectedResult.new_thread)).turns.length, 1)
+  console.log('PASS launcher rejection keeps the saved link and never resubmits the prompt')
+
+  const pending = () => invoke(agent, 'pending-link').trim()
+  const retry = (id) => invoke(agent, 'open-link', id)
+  const destination = rejectedResult.new_thread
+  assert.equal(pending().split('\n')[0], destination)
+  assert.ok(pending().includes(rejectedResult.url))
+  // Neither a different valid UUID nor a failed attempt consumes the pending link.
+  assert.throws(() => retry(secondB.id), (err) => err.status > 0)
+  assert.throws(() => retry(destination), (err) => err.status > 0)
+  assert.equal(pending().split('\n')[0], destination)
+  writeFileSync(launcher, recordingLauncher)
+  retry(destination)
+  assert.equal(pending(), '')
+  assert.throws(() => retry(destination), (err) => err.status > 0)
+  assert.deepEqual(readFileSync(links, 'utf8').trim().split('\n'), [result.url, rejectedResult.url])
+  const recheck = request('check', rejected.base, 'fail')
+  assert.equal(recheck.project_a.open_requested, false)
+  assert.equal(model.calls.length, next + 2)
+  assert.equal(receipts().length, 2)
+  assert.equal((await model.read(destination)).turns.length, 1)
+  console.log('PASS a pending link can be reopened once without replaying the turn or masking the original failure')
 } catch (error) {
   if (existsSync(join(state, 'agent.log'))) console.error(readFileSync(join(state, 'agent.log'), 'utf8'))
   throw error

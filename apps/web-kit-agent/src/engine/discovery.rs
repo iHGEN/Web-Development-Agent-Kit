@@ -127,6 +127,9 @@ struct Discovery {
     /// The last time we saw each project disabled. Reinstalling must never
     /// replay a high-usage task completed while supervision was off.
     disabled: HashMap<PathBuf, i64>,
+    // Idle projects keep only the verified checkout and history boundary,
+    // never conversation data. Revalidate both before restoring the boundary.
+    idle: HashMap<PathBuf, (Checkout, i64)>,
     projects: BTreeMap<PathBuf, Project>,
     writing: BTreeMap<PathBuf, JoinHandle<()>>,
     previous: Value,
@@ -134,7 +137,7 @@ struct Discovery {
 
 impl Discovery {
     fn publish(&mut self, connection: &str) -> Result<()> {
-        let report = json!({"pid":std::process::id(),"discovery":true,"connection":connection,
+        let report = json!({"pid":std::process::id(),"version":env!("CARGO_PKG_VERSION"),"discovery":true,"connection":connection,
           "start_ms":self.since,"preview":self.preview,"no_open":self.no_open,
           "projects":self.projects.keys().collect::<Vec<_>>()});
         if self.previous != report {
@@ -217,8 +220,19 @@ impl Discovery {
         // Inactive trackers are discarded. On return, do not read earlier
         // user requests from a previous branch, disabled interval or task.
         self.disabled.retain(|_, t| *t >= clock - 130_000);
-        self.projects
-            .retain(|p, _| allowed.contains(p) || self.writing.contains_key(p));
+        self.idle.retain(|p, _| !self.disabled.contains_key(p));
+        self.projects.retain(|p, item| {
+            if allowed.contains(p) || self.writing.contains_key(p) {
+                return true;
+            }
+            if !self.disabled.contains_key(p) && !item.watch.suspended {
+                self.idle.insert(
+                    p.clone(),
+                    (item.watch.original.clone(), item.watch.cfg.since),
+                );
+            }
+            false
+        });
         for root in allowed {
             if self.writing.contains_key(&root) {
                 continue;
@@ -244,13 +258,17 @@ impl Discovery {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
+                let floor = match self.idle.remove(&root) {
+                    Some((previous, since)) if previous == original => since,
+                    Some(_) => clock, // A checkout change while idle requires a new turn.
+                    None => clock - 120_000,
+                };
                 let since = self
                     .disabled
-                    .get(&root)
-                    .copied()
+                    .remove(&root)
                     .unwrap_or(self.since)
                     .max(modified)
-                    .max(clock - 120_000)
+                    .max(floor)
                     .max(self.since);
                 let cfg = Session {
                     root: root.clone(),
@@ -310,6 +328,7 @@ pub fn run(state: PathBuf, home: PathBuf, since: i64, no_open: bool, preview: bo
         preview,
         no_open,
         disabled: HashMap::new(),
+        idle: HashMap::new(),
         projects: BTreeMap::new(),
         writing: BTreeMap::new(),
         previous: Value::Null,

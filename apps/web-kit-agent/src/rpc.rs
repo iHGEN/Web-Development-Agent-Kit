@@ -228,9 +228,14 @@ impl Server {
                                 | "ephemeral"
                                 | "parentThreadId"
                                 | "forkedFromId"
+                                | "gitInfo"
                                 | "status"
                         )
                     });
+                    // The checkout check needs branch and commit, never the remote URL.
+                    if let Some(info) = fields.get_mut("gitInfo").and_then(Value::as_object_mut) {
+                        info.retain(|key, _| matches!(key.as_str(), "branch" | "sha"));
+                    }
                 }
                 data.push(row)
             }
@@ -273,27 +278,135 @@ impl Drop for Server {
         let _ = self.child.wait();
     }
 }
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// An accepted link is not proof that a window became visible.
 pub fn open(id: &str) -> Result<()> {
     ensure!(crate::history::uuid(id), "invalid thread ID");
     let uri = format!("codex://threads/{id}");
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut c = Command::new("/usr/bin/open");
-        c.arg("-g");
-        c
-    };
     #[cfg(windows)]
-    let mut command = Command::new("explorer.exe");
+    return windows_open(uri);
+    #[cfg(target_os = "macos")]
+    return mac_open(&uri, true);
     #[cfg(not(any(windows, target_os = "macos")))]
-    let mut command = Command::new("xdg-open");
+    launch_link(Command::new("xdg-open").arg(uri), OPEN_TIMEOUT)
+}
+
+#[cfg(target_os = "macos")]
+pub fn mac_open(target: &str, background: bool) -> Result<()> {
+    let mut command = Command::new("/usr/bin/open");
+    if background {
+        command.arg("-g");
+    }
+    launch_link(command.arg(target), OPEN_TIMEOUT)
+}
+
+#[cfg(not(windows))]
+fn launch_link(command: &mut Command, timeout: Duration) -> Result<()> {
     let mut child = command
-        .arg(uri)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .context("Could not start the desktop link handler")?;
+    let deadline = Instant::now() + timeout;
+    let failure = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                ensure!(status.success(), "Desktop link handler returned {status}");
+                return Ok(());
+            }
+            Err(e) => break anyhow!("Could not check the desktop link handler: {e}"),
+            Ok(None) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break anyhow!("Desktop link handler timed out");
+        }
+        thread::sleep(Duration::from_millis(40).min(remaining));
+    };
+    // macOS uses a separate launcher. An xdg-open implementation may
+    // replace itself with the user's application, so never kill it.
+    #[cfg(target_os = "macos")]
+    let _ = child.kill();
     thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(())
+    Err(failure)
+}
+
+// Explorer's process exit code does not report URL dispatch. Ask the shell
+// directly on its own COM thread. Never terminate Explorer on timeout.
+#[cfg(windows)]
+fn windows_open(uri: String) -> Result<()> {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            window: isize,
+            action: *const u16,
+            file: *const u16,
+            args: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut std::ffi::c_void, flags: u32) -> i32;
+        fn CoUninitialize();
+    }
+    let (tx, rx) = sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        let url: Vec<u16> = uri.encode_utf16().chain([0]).collect();
+        let null = std::ptr::null();
+        // SAFETY: fresh single-threaded apartment, balanced initialization,
+        // validated NUL-terminated URL and no extra arguments.
+        let result = unsafe {
+            let hr = CoInitializeEx(std::ptr::null_mut(), 2);
+            if hr < 0 {
+                Err(anyhow!(
+                    "Could not initialize Windows desktop links ({hr:#x})"
+                ))
+            } else {
+                let code = ShellExecuteW(0, null, url.as_ptr(), null, null, 1);
+                CoUninitialize();
+                if code > 32 {
+                    Ok(())
+                } else {
+                    Err(anyhow!("Windows declined the desktop link (code {code})"))
+                }
+            }
+        };
+        let _ = tx.send(result);
+    })?;
+    rx.recv_timeout(OPEN_TIMEOUT)
+        .context("No response from the Windows link handler")?
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_requires_a_successful_exit() {
+        launch_link(&mut Command::new("/usr/bin/true"), OPEN_TIMEOUT).unwrap();
+        let rejected = launch_link(
+            Command::new("/bin/sh").args(["-c", "exit 17"]),
+            OPEN_TIMEOUT,
+        );
+        assert!(rejected.unwrap_err().to_string().contains("17"));
+        assert!(launch_link(&mut Command::new("/no-such-launcher"), OPEN_TIMEOUT).is_err());
+        assert!(open("invalid thread").is_err());
+    }
+
+    #[test]
+    fn stalled_handler_has_a_deadline() {
+        let start = Instant::now();
+        let result = launch_link(
+            Command::new("/bin/sh").args(["-c", "exec sleep 12"]),
+            Duration::from_millis(100),
+        );
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 }

@@ -25,13 +25,13 @@ use std::{
 };
 
 fn create_dir(path: &Path) -> Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(path)?;
     }
-    builder.create(path)?;
+    #[cfg(not(unix))]
+    fs::create_dir(path)?;
     Ok(())
 }
 fn home() -> Result<PathBuf> {
@@ -78,18 +78,25 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 fn preflight() -> Result<i64> {
+    let version = env!("CARGO_PKG_VERSION");
     let path = state()?;
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(path.join("agent.lock"))
-        .context("Please install Web Kit Agent 0.2.0 first and wait for it to start.")?;
+        .with_context(|| {
+            format!("Please install Web Kit Agent {version} first and wait for it to start.")
+        })?;
     ensure!(
         matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock))
             && !path.join("stop").exists(),
         "The agent is stopped. Reopen its installer and start it before testing."
     );
     let cfg = file_json(&path.join("watching.json"))?;
+    ensure!(
+        cfg["version"] == version,
+        "Use the matching Web Kit Agent {version} installer before running this test."
+    );
     ensure!(
         cfg["discovery"] == true && cfg["preview"] == false && cfg["no_open"] == false,
         "The running agent must have automatic discovery, submission and desktop links enabled."

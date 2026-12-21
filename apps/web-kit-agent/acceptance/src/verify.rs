@@ -218,8 +218,26 @@ impl Run {
         ensure!(files.len() == 1, "More than one A checkpoint");
         let receipt = file_json(&files[0])?;
         let checkpoint = &receipt["checkpoint"];
+        // Discovery can legitimately start a new observation period after an
+        // idle interval. Reconstruct exactly that period while independently
+        // checking the original prompt and latest turn across the entire run.
+        let since = checkpoint["history_since_ms"]
+            .as_i64()
+            .context("Missing checkpoint observation time")?;
         ensure!(
-            checkpoint["source"] == serde_json::to_value(&s)?
+            since >= self.agent_started && since <= s.time_ms,
+            "The observation period does not cover A's triggering turn"
+        );
+        let observed = read_snapshot(original, &self.alpha, since.max(self.since))?;
+        ensure!(
+            observed.turn == s.turn
+                && observed.completed_ms == s.completed_ms
+                && observed.used == s.used
+                && observed.capacity == s.capacity
+                && observed.latest_request == s.latest_request
+                && observed.original_request.contains(&self.ready_a)
+                && observed.original_request.contains(&self.answer_a)
+                && checkpoint["source"] == serde_json::to_value(&observed)?
                 && checkpoint["project"] == json!(self.alpha)
                 && checkpoint["context_threshold"] == 50,
             "A checkpoint differs from the original thread, turn or context reading"
@@ -274,13 +292,23 @@ impl Run {
         );
         let received = reply(&turns[0])?;
         let answer_matches = received == self.answer_a;
-        let open =
-            receipt["open_requested"] == true && receipt["url"] == format!("codex://threads/{id}");
+        let url = format!("codex://threads/{id}");
+        let open = receipt["open_requested"] == true
+            && receipt["url"] == url
+            && receipt["navigation_error"].is_null();
+        let navigation = if open {
+            String::new()
+        } else {
+            let reason = receipt["navigation_error"]
+                .as_str()
+                .unwrap_or("No confirmed desktop link request");
+            format!("{reason}. The prompt was already submitted. Open {url} to view it. ")
+        };
         Ok(
             json!({"status":if open&&answer_matches {"ok"} else {"fail"},
             "detail":format!("A crossed at {pct} ({} / {}). One matching prompt was submitted and answered in a fresh A chat. B stayed unchanged. {}{}",
-               s.used,s.capacity,if open {""} else {"No desktop open request. "},if answer_matches {""}else{"The model gave a different reply than requested."}),
-            "project_a":{"original":s.thread,"turn":s.turn,"used":s.used,"capacity":s.capacity,"new_chat":id,"new_turn":turn,"automatic_prompt_verified":true,"expected_reply":answer_matches,"open_requested":open},
+               s.used,s.capacity,navigation,if answer_matches {""}else{"The model gave a different reply than requested."}),
+            "project_a":{"original":s.thread,"turn":s.turn,"used":s.used,"capacity":s.capacity,"new_chat":id,"new_turn":turn,"automatic_prompt_verified":true,"expected_reply":answer_matches,"open_requested":open,"url":url,"navigation_error":receipt["navigation_error"]},
             "project_b":b,"control_unchanged":true}),
         )
     }

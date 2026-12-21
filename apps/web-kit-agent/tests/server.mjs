@@ -221,16 +221,19 @@ args = ${JSON.stringify([fileURLToPath(new URL('./score-tool.mjs', import.meta.u
     env,
     calls,
     close,
-    async start(cwd) {
+    async start(cwd, sandbox = edit ? 'workspace-write' : 'read-only') {
       const { thread } = await rpc('thread/start', {
         cwd,
         ephemeral: false,
-        sandbox: edit ? 'workspace-write' : 'read-only',
+        sandbox,
       })
       return thread
     },
     async read(threadId) {
       return (await rpc('thread/read', { threadId, includeTurns: true })).thread
+    },
+    async resume(threadId, cwd, sandbox) {
+      await rpc('thread/resume', { threadId, cwd, sandbox })
     },
     async turn(threadId, prompt, used, reply = 'Test turn complete.') {
       if (scripted.has(threadId)) throw new Error('Duplicate concurrent turn')

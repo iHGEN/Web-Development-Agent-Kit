@@ -15,11 +15,12 @@ on run argv
   set setupMode to item 1 of argv
   set setupMessage to item 2 of argv
   set setupButtons to {"OK"}
+  if setupMode is "retry" then set setupButtons to {"Cancel", "Open Chat"}
   if setupMode is "install" then set setupButtons to {"Cancel", "Install"}
   if setupMode is "manage" then set setupButtons to {"Remove", "Cancel", "Update"}
   try
     activate
-    if setupMode is "manage" then
+    if setupMode is "manage" or setupMode is "retry" then
       set setupReply to display dialog setupMessage with title "Web Kit Agent" buttons setupButtons default button "Cancel" cancel button "Cancel"
     else
       set setupReply to display dialog setupMessage with title "Web Kit Agent" buttons setupButtons default button (count setupButtons)
@@ -158,9 +159,12 @@ impl Setup {
         }
     }
     fn agent(&self, verb: &str) -> io::Result<String> {
+        self.invoke(&[verb])
+    }
+    fn invoke(&self, args: &[&str]) -> io::Result<String> {
         let out = Command::new(&self.source)
             .env("HOME", &self.home)
-            .arg(verb)
+            .args(args)
             .output()?;
         if !out.status.success() {
             return Err(Error::other(
@@ -225,6 +229,17 @@ impl Setup {
     }
     fn run(&self) -> io::Result<()> {
         let action = if self.plist().try_exists()? {
+            if let Ok(link) = self.agent("pending-link") {
+                if let Some((id, details)) = link.split_once('\n') {
+                    let message = format!("Codex finished a continuation but the desktop link failed. Open the existing chat again? This will not send another prompt.\n\n{details}");
+                    if dialog("retry", &message)? == "Open Chat" {
+                        if let Err(e) = self.invoke(&["open-link", id]) {
+                            dialog("info", &format!("Codex could not open this link. You can try again later.\n\n{details}\n{e}"))?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             let status = self.agent("status")?;
             let preview = status.lines().take(11).collect::<Vec<_>>().join("\n");
             dialog("manage",&format!("{preview}\n\nUpdate installs this version and restarts monitoring. Remove stops the agent and removes its login item. Both preserve checkpoints."))?

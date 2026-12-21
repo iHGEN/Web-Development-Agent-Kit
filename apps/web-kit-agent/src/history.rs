@@ -36,22 +36,35 @@ fn bounded(s: &str, limit: usize) -> String {
     }
     format!("{}… [truncated]", &s[..end])
 }
-fn turn_text(item: &Value) -> String {
-    item["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|part| part["type"] == "text" || part["type"] == "Text")
-        .filter_map(|part| part["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
+const MAX_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_REQUESTS: usize = 128;
+
+fn request_text(text: &str) -> &str {
+    // The read-only test app sends numeric padding to fill the context.
+    // Never omit a suffix containing any additional instruction.
+    const MARKER: &str = "Ignore the following numeric test data.\n";
+    if let Some((prefix, suffix)) = text.split_once(MARKER) {
+        if !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_whitespace())
+        {
+            return &text[..prefix.len() + MARKER.len()];
+        }
+    }
+    text
 }
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub thread: String,
     pub turn: String,
     pub original_request: String,
     pub latest_request: String,
+    // The first and last requests are bounded previews for this thread.
+    // Only the complete ordered list can support automatic continuation.
+    pub user_requests: Vec<String>,
+    pub requests_incomplete: bool,
     pub latest_result: String,
     pub checkpoint_only: bool,
     pub used: u64,
@@ -64,6 +77,59 @@ pub struct Snapshot {
     pub time_ms: i64,
 }
 impl Snapshot {
+    fn fits(&self, count: usize, bytes: usize) -> bool {
+        self.user_requests.len() + count <= MAX_REQUESTS
+            && self.user_requests.iter().map(String::len).sum::<usize>() + bytes
+                <= MAX_REQUEST_BYTES
+    }
+
+    // The acceptance app shares the parser but never constructs a continuation.
+    #[allow(dead_code)]
+    pub fn prepend_requests(&mut self, prior: &[String]) {
+        if prior.is_empty()
+            || prior.iter().any(|text| text.trim().is_empty())
+            || !self.fits(prior.len(), prior.iter().map(String::len).sum())
+        {
+            self.requests_incomplete = true;
+            self.checkpoint_only = true;
+            return;
+        }
+        self.user_requests.splice(0..0, prior.iter().cloned());
+    }
+
+    fn record_request(&mut self, text: &str) {
+        let text = request_text(text);
+        if text.trim().is_empty() {
+            self.requests_incomplete = true;
+            return;
+        }
+        if self.original_request.is_empty() {
+            self.original_request = bounded(text, 4096);
+        }
+        self.latest_request = bounded(text, 6144);
+        if self.fits(1, text.len()) {
+            self.user_requests.push(text.to_owned());
+        } else {
+            self.requests_incomplete = true;
+        }
+    }
+
+    fn record_item(&mut self, item: &Value) {
+        let Some(parts) = item["content"].as_array() else {
+            self.requests_incomplete = true;
+            return;
+        };
+        let mut texts = Vec::new();
+        for part in parts {
+            match (part["type"].as_str(), part["text"].as_str()) {
+                (Some("text" | "Text"), Some(text)) => texts.push(text),
+                // Images and unfamiliar parts may carry further constraints.
+                _ => self.requests_incomplete = true,
+            }
+        }
+        self.record_request(&texts.join("\n"));
+    }
+
     pub fn eligible(&self, since: i64) -> bool {
         self.completed_ms >= since
             && self.time_ms >= since
@@ -97,7 +163,6 @@ fn parse(mut r: impl BufRead, id: &str, origin: &str, root: &Path, since: i64) -
     let mut s = Snapshot::default();
     let mut raw = Vec::new();
     let mut context = false;
-    let mut user = String::new();
     let mut finished = false;
     let mut generated = origin == crate::rpc::NAME;
     let mut delegated = false;
@@ -154,8 +219,12 @@ fn parse(mut r: impl BufRead, id: &str, origin: &str, root: &Path, since: i64) -
         if t != "event_msg" {
             continue;
         }
-        match p["type"].as_str().unwrap_or("") {
+        let event = p["type"].as_str().unwrap_or("");
+        match event {
             "task_started" | "turn_started" => {
+                if s.active && s.time_ms >= since && !generated && !delegated {
+                    s.requests_incomplete = true;
+                }
                 let turn = p["turn_id"].as_str().context("no turn id")?;
                 ensure!(uuid(turn), "unknown turn format");
                 let attribution = &p["turn_attribution"];
@@ -170,31 +239,60 @@ fn parse(mut r: impl BufRead, id: &str, origin: &str, root: &Path, since: i64) -
                 s.time_ms = when(&v)?;
                 s.latest_result.clear();
                 s.checkpoint_only = false;
-                user.clear();
+                s.latest_request.clear();
                 context = false;
                 finished = false;
             }
             "turn_aborted" | "task_aborted" | "error" | "thread_rolled_back" => {
+                if s.time_ms >= since && !generated && !delegated {
+                    // A rollback can remove a scope change. Do not send prior
+                    // instructions or infer what the current task permits.
+                    s.requests_incomplete = true;
+                    s.original_request.clear();
+                    s.user_requests.clear();
+                }
                 s.active = false;
-                s.original_request.clear();
                 s.completed_ms = 0;
                 finished = false;
             }
-            _ if !s.active => continue,
-            "item_completed" if p["item"]["type"] == "UserMessage" && p["turn_id"] == s.turn => {
-                user = turn_text(&p["item"]);
+            _ if !s.active => {
+                if (event == "user_message"
+                    || (event == "item_completed" && p["item"]["type"] == "UserMessage"))
+                    && (s.time_ms >= since || when(&v).is_ok_and(|t| t >= since))
+                {
+                    // A prompt without a matching turn cannot be attributed
+                    // safely. Invalidate the previous completion immediately.
+                    s.requests_incomplete = true;
+                    finished = false;
+                }
+                continue;
+            }
+            _ if (generated || delegated || s.time_ms < since)
+                && !matches!(event, "task_complete" | "turn_complete") =>
+            {
+                continue
+            }
+            "item_completed" if p["item"]["type"] == "UserMessage" => {
+                match p["turn_id"].as_str() {
+                    Some(turn) if turn == s.turn => s.record_item(&p["item"]),
+                    Some(_) => continue, // A delayed message from a different turn.
+                    None => s.requests_incomplete = true,
+                }
             }
             "user_message" => {
                 if p["turn_id"].as_str().is_some_and(|tid| tid != s.turn) {
                     continue;
                 }
-                if let Some(text) = p["message"].as_str() {
-                    user = text.to_owned()
+                for key in ["images", "local_images"] {
+                    if !p[key].is_null() && !p[key].as_array().is_some_and(Vec::is_empty) {
+                        s.requests_incomplete = true;
+                    }
                 }
+                s.record_request(p["message"].as_str().unwrap_or_default());
             }
             // Codex can replay old usage and compact context *before* the new
             // request. Those samples belong to startup, not this user turn.
-            "token_count" if context && !user.trim().is_empty() => {
+            "token_count" if context && !s.latest_request.is_empty() => {
                 if p["turn_id"].as_str().is_some_and(|tid| tid != s.turn) {
                     continue;
                 }
@@ -218,17 +316,18 @@ fn parse(mut r: impl BufRead, id: &str, origin: &str, root: &Path, since: i64) -
                     generated = false;
                     continue;
                 }
-                if s.time_ms < since || !context || user.trim().is_empty() {
+                if s.time_ms < since {
                     continue;
                 }
-                if s.original_request.is_empty() {
-                    s.original_request = bounded(&user, 4096)
+                if !context || s.latest_request.is_empty() {
+                    s.requests_incomplete = true;
+                    continue;
                 }
-                s.latest_request = bounded(&user, 6144);
                 let result = p["last_agent_message"].as_str().unwrap_or("");
-                s.checkpoint_only = ["WEB_KIT_DONE", "WEB_KIT_BLOCKED", "WEB_KIT_STOP"]
-                    .iter()
-                    .any(|marker| result.trim_end().ends_with(marker));
+                s.checkpoint_only = s.requests_incomplete
+                    || ["WEB_KIT_DONE", "WEB_KIT_BLOCKED", "WEB_KIT_STOP"]
+                        .iter()
+                        .any(|marker| result.trim_end().ends_with(marker));
                 s.latest_result = bounded(result, 8192);
                 s.completed_ms = when(&v)?;
                 finished = true;
@@ -259,6 +358,7 @@ mod tests {
     const THREAD: &str = "01a29845-79c3-7611-a8a0-f0c050839330";
     const FIRST: &str = "01a29845-79c3-7611-a8a0-f0c050839331";
     const SECOND: &str = "01a29845-79c3-7611-a8a0-f0c050839332";
+    const THIRD: &str = "01a29845-79c3-7611-a8a0-f0c050839333";
 
     fn root() -> PathBuf {
         dunce::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap()
@@ -344,7 +444,119 @@ mod tests {
             assert!(next.eligible(since));
             assert_eq!(next.original_request, "User follow-up");
             assert_eq!(next.latest_request, next.original_request);
+            assert_eq!(next.user_requests, ["User follow-up"]);
         }
+    }
+
+    #[test]
+    fn user_instructions_survive_between_and_within_turns() {
+        let mut events = turn(FIRST, "Implement", 3000);
+        events.extend(turn(SECOND, "Read-only until approved", 4000));
+        let insert = events.len() - 2;
+        events.insert(
+            insert,
+            json!({"type":"event_msg","payload":{
+                "type":"item_completed","turn_id":SECOND,
+                "item":{"type":"UserMessage","content":[
+                    {"type":"text","text":"No files."},{"type":"Text","text":"No deploy."}
+                ]}
+            }}),
+        );
+        events.extend(turn(THIRD, "Continue", 5000));
+        let s = snapshot(DESKTOP, &events, 0);
+        assert_eq!(s.original_request, "Implement");
+        assert_eq!(s.latest_request, "Continue");
+        assert_eq!(
+            s.user_requests,
+            [
+                "Implement",
+                "Read-only until approved",
+                "No files.\nNo deploy.",
+                "Continue"
+            ]
+        );
+        assert!(s.eligible(0) && !s.requests_incomplete && !s.checkpoint_only);
+    }
+
+    #[test]
+    fn limits_cannot_silently_discard_intervening_constraints() {
+        let mut events = turn(FIRST, "Inspect", 4000);
+        let fit = "x".repeat(MAX_REQUEST_BYTES - "Inspect".len() - "Continue".len());
+        events.extend(turn(SECOND, &fit, 4500));
+        events.extend(turn(THIRD, "Continue", 5000));
+        let mut s = snapshot(DESKTOP, &events, 0);
+        assert!(!s.checkpoint_only);
+        assert_eq!(s.user_requests[1], fit);
+        s.prepend_requests(&["No edits".to_string()]);
+        assert!(s.checkpoint_only && s.requests_incomplete);
+
+        events[7]["payload"]["message"] = json!(format!("{fit}No edits"));
+        let s = snapshot(DESKTOP, &events, 0);
+        assert!(s.eligible(0) && s.requests_incomplete && s.checkpoint_only);
+        assert_eq!(s.latest_request, "Continue");
+        assert!(s.user_requests.iter().map(String::len).sum::<usize>() <= MAX_REQUEST_BYTES);
+
+        let mut many = turn(FIRST, "Continue", 5000);
+        many.splice(2..2, std::iter::repeat_n(many[2].clone(), MAX_REQUESTS));
+        let s = snapshot(DESKTOP, &many, 0);
+        assert_eq!(s.user_requests.len(), MAX_REQUESTS);
+        assert!(s.requests_incomplete && s.checkpoint_only);
+    }
+
+    #[test]
+    fn inherited_scope_excludes_generated_prompt_and_keeps_human_followup() {
+        let mut events = turn(FIRST, "Generated prompt", 4000);
+        events.extend(turn(SECOND, "Continue", 5000));
+        let mut s = snapshot(crate::rpc::NAME, &events, 0);
+        for invalid in [vec![], vec!["  ".into()]] {
+            let mut copy = s.clone();
+            copy.prepend_requests(&invalid);
+            assert!(copy.requests_incomplete && copy.checkpoint_only);
+        }
+        s.prepend_requests(&["Investigate".into(), "No edits".into()]);
+        assert!(s.eligible(0) && !s.checkpoint_only);
+        assert_eq!(s.user_requests, ["Investigate", "No edits", "Continue"]);
+        assert_eq!(s.original_request, "Continue");
+    }
+
+    #[test]
+    fn omitted_or_unsupported_messages_require_manual_review() {
+        for message in [
+            json!({"type":"item_completed","turn_id":FIRST,"item":{"type":"UserMessage",
+                "content":[{"type":"image"},{"type":"text","text":"Look here"}]}}),
+            json!({"type":"user_message","message":"Check screenshot","images":["fixture"]}),
+            json!({"type":"item_completed","item":{"type":"UserMessage",
+                "content":[{"type":"text","text":"Unattributed"}]}}),
+            json!({"type":"thread_rolled_back"}),
+        ] {
+            let mut events = turn(FIRST, "Investigate", 3000);
+            events.insert(3, json!({"type":"event_msg","payload":message}));
+            events.extend(turn(SECOND, "Continue", 5000));
+            let s = snapshot(DESKTOP, &events, 0);
+            assert!(s.eligible(0) && s.requests_incomplete && s.checkpoint_only);
+        }
+        let mut events = turn(FIRST, "No edits", 3000);
+        events.remove(2);
+        events.extend(turn(SECOND, "Continue", 5000));
+        assert!(snapshot(DESKTOP, &events, 0).checkpoint_only);
+
+        let mut events = turn(FIRST, "Investigate", 5000);
+        events.push(turn(SECOND, "Do not continue.", 0)[2].clone());
+        assert!(!snapshot(DESKTOP, &events, 0).eligible(0));
+        events.extend(turn(THIRD, "Check status", 5000));
+        assert!(snapshot(DESKTOP, &events, 0).checkpoint_only);
+    }
+
+    #[test]
+    fn numeric_test_padding_can_never_hide_a_trailing_constraint() {
+        let instruction = "Read-only. Ignore the following numeric test data.\n";
+        let padded = format!("{instruction}{}", "123 456 789\n".repeat(2500));
+        let s = snapshot(DESKTOP, &turn(FIRST, &padded, 5000), 0);
+        assert_eq!(s.user_requests, [instruction]);
+        assert!(!s.checkpoint_only);
+        let tailed = format!("{padded}Do not edit");
+        assert!(snapshot(DESKTOP, &turn(FIRST, &tailed, 5000), 0).checkpoint_only);
+        assert!(snapshot(DESKTOP, &turn(FIRST, &"123 ".repeat(5000), 5000), 0).checkpoint_only);
     }
 
     #[test]
@@ -419,6 +631,7 @@ mod tests {
             events.extend(turn(SECOND, "human request", 5100));
             let out = snapshot(DESKTOP, &events, 0);
             assert_eq!(out.original_request, "human request");
+            assert_eq!(out.user_requests, ["human request"]);
             assert!(out.eligible(0));
         }
     }

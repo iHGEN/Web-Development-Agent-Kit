@@ -1,12 +1,12 @@
 WEB KIT   /   Two-project rollover test for Mac
 
 What you need
-A signed-in local Codex desktop app and the Web Kit Agent 0.2.0 background process. Both Mac apps in this folder support Intel and Apple Silicon. They have ad hoc signatures and are not notarized. Follow your device policy if macOS blocks a launch.
+A signed-in local Codex desktop app and the Web Kit Agent 0.2.1 background process. Both Mac apps in this folder support Intel and Apple Silicon. They have ad hoc signatures and are not notarized. Follow your device policy if macOS blocks a launch.
 
 This is a live test. It uses your actual model quota and creates local chats. The helper creates two disposable Web Kit folders under Web Kit Rollover Tests in your home folder. Your real repositories are not test inputs. Leave other Web Kit chats idle because the normal background agent remains active for all eligible projects.
 
 1   Start the agent
-If version 0.2.0 is already running with automatic discovery, skip installation.
+If version 0.2.1 is already running with automatic discovery, skip installation. For an older installation, open the included Install Web Kit Agent and choose Update.
 Otherwise open Install Web Kit Agent and confirm Install once. This adds a per-user login item. Reopen that installer later to see status or remove it. Wait until the agent is listening for local Codex projects.
 
 2   Open Web Kit Rollover Test
@@ -25,6 +25,8 @@ When A reaches or crosses half, let the original response finish. Do not click a
 PASS requires a qualifying recorded A turn, one matching checkpoint, a different A thread with one matching submitted prompt and the expected reply, the correct desktop link request, unchanged B conversation and file hashes, and your visual confirmation. The automatic check compares the initial and final states. It cannot detect temporary changes that were fully reverted or see which window is on screen.
 
 SUBMITTED BUT NOT SHOWN means the submitted continuation passed the checks but you did not see the new chat appear. SUBMITTED · DISPLAY UNCONFIRMED means you could not verify navigation. CHECK FAILED or INCOMPLETE means the evidence was insufficient or changed. Do not resend the handoff to get a passing result.
+
+If a desktop link fails, finish recording the visual result first. Then reopen Install Web Kit Agent and choose Open Chat to retry just the link. The original test result stays unchanged.
 
 Choose Show report to see RESULT.txt. The run folder also has evidence.json with identifiers, hashes and test readings. The report omits your chat transcripts. If you need help, share the verdict and readings. Redact local identifiers if you prefer.
 

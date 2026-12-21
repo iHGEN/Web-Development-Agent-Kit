@@ -67,6 +67,45 @@ fn lock(root: &Path) -> Result<File> {
         .context("Web Kit Agent is already running. Use status or stop first.")?;
     Ok(f)
 }
+// Failed URL dispatches remain independently recoverable even after a project
+// leaves discovery. A retry never initializes App Server or submits a turn.
+fn pending_link(state: &Path, selected: Option<&str>) -> Result<Option<(String, String)>> {
+    let dir = state.join("pending-links");
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
+    private(&dir)?;
+    let mut newest = None;
+    for item in fs::read_dir(dir)? {
+        let entry = item?;
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !history::uuid(&id)
+            || selected.is_some_and(|expected| expected != id)
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if data["thread"] != id {
+            continue;
+        }
+        let Some(project) = data["project"].as_str() else {
+            continue;
+        };
+        let Some(saved) = data["saved_ms"].as_i64() else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(time, _, _)| *time < saved) {
+            newest = Some((saved, id, project.replace(['\r', '\n'], " ")));
+        }
+    }
+    Ok(newest.map(|(_, id, project)| (id, project)))
+}
 fn help() {
     println!("Web Kit Agent {} · background Codex rollover at 50%
 
@@ -74,6 +113,8 @@ fn help() {
   web-kit-agent auto [--no-open] [--preview]
   web-kit-agent watch [--no-open] [--preview] [PROJECT ...]
   web-kit-agent status
+  web-kit-agent pending-link
+  web-kit-agent open-link THREAD_ID
   web-kit-agent stop
 
 The installer runs auto at login. Without paths, discover Web Kit projects from local Codex desktop activity.
@@ -96,6 +137,30 @@ fn main() -> Result<()> {
     let stop = state.join("stop");
     let report = state.join("watching.json");
     let log = state.join("agent.log");
+    if cmd == "pending-link" {
+        if let Some((id, root)) = pending_link(&state, None)? {
+            println!("{id}\n{root}\ncodex://threads/{id}");
+        }
+        return Ok(());
+    }
+    if cmd == "open-link" {
+        ensure!(
+            args.len() == 2 && history::uuid(&args[1]),
+            "Expected one thread ID"
+        );
+        let (id, _) =
+            pending_link(&state, Some(&args[1]))?.context("No pending link for that thread")?;
+        let path = state.join("pending-links").join(&id);
+        let claim = File::open(&path)?;
+        claim.try_lock().context("Link already opening")?;
+        ensure!(path.try_exists()?, "Link no longer pending");
+        #[cfg(target_os = "macos")]
+        rpc::mac_open(&format!("codex://threads/{id}"), false)?;
+        #[cfg(not(target_os = "macos"))]
+        rpc::open(&id)?;
+        fs::remove_file(path)?;
+        return Ok(());
+    }
     if cmd == "status" {
         let rich =
             std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none() && !cfg!(windows);
@@ -127,14 +192,18 @@ fn main() -> Result<()> {
                 "Automatic"
             };
             println!(
-                "{}   ·   {mode}   ·   50% rollover",
-                style("1", "Web Kit Agent")
+                "{} {}   ·   {mode}   ·   50% rollover",
+                style("1", "Web Kit Agent"),
+                config["version"].as_str().unwrap_or("0.2.0 or earlier")
             );
             if config["discovery"] == true {
                 println!(
                     "Project discovery   ·   {}",
                     config["connection"].as_str().unwrap_or("waiting")
                 );
+            }
+            if let Ok(Some((id, root))) = pending_link(&state, None) {
+                println!("Open failed · {root}\n  codex://threads/{id}");
             }
             for path in config["projects"]
                 .as_array()
@@ -337,7 +406,7 @@ fn main() -> Result<()> {
     let observer = engine::Observer::new(&bin, &state)?;
     save(
         &report,
-        &json!({"pid":std::process::id(),"projects":roots,"start_ms":since,"preview":preview,"no_open":no_open}),
+        &json!({"pid":std::process::id(),"version":env!("CARGO_PKG_VERSION"),"projects":roots,"start_ms":since,"preview":preview,"no_open":no_open}),
         false,
     )?;
     for root in roots {
