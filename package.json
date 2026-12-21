@@ -7,6 +7,7 @@
     "web-kit": "bin/web-kit-entry.js"
   },
   "scripts": {
+    "test:chatgpt": "node tests/chatgpt-smoke.mjs",
     "test:speckit": "node tests/speckit-setup-smoke.mjs && node tests/speckit-handoff-smoke.mjs && node tests/speckit-preset-smoke.mjs && node tests/speckit-cli-smoke.mjs",
     "test:local-instructions": "node tests/local-ai-instructions-smoke.mjs",
     "test:pr-creation": "node tests/pr-open-smoke.mjs",
