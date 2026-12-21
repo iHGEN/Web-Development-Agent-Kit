@@ -395,6 +395,24 @@ npx @ihgen/web-kit status --task-id TASK-042
 
 Project/application percentages require evidence; Web Kit does not treat an AI's intuitive completion guess as project status.
 
+## ChatGPT app mode
+
+In a ChatGPT app chat with access to the installed project's `AGENTS.md`, the lead assistant checks for matching work on the first relevant message. It saves a short summary when implementation, decisions, checks or blockers change. In a new chat, say **“Continue working on this project”** or name the task if several are active.
+
+For clients that do not load repository instructions automatically, add this once to the ChatGPT project's instructions, replacing the repository placeholder.
+
+> For implementation and continuation in OWNER/REPO, load the project's AGENTS.md and .agent-core/rules/chatgpt.md. Use ChatGPT mode and keep private progress checkpoints in my ChatGPT Library. On the first relevant message look for matching progress, verify it against the current repository and follow my latest request.
+
+The [app rule](pack/rules/chatgpt.md) uses the existing job tracker. The app adapter saves up to 8 KiB per task in the worktree's private Git metadata, separate from the native supervisor. The local file survives only in that checkout. For a fresh checkout, the assistant needs an authorized private store accessible in both chats. It saves the compact JSON there through the app's tools. Local instruction mode also requires the project instructions or another accessible copy of the rule.
+
+The checkpoint includes the goal, task status, recent evidence, branch, commit, dirty flag and next action. It cannot carry unsaved code across machines. A changed commit, dirty checkout or missing job requires reconciliation. The adapter never restores approval or validation state.
+
+Each app task ID belongs to one repository, subdirectory and branch in the worktree. Switching branches or changing the project’s origin cannot silently transfer that job. Use a different task ID for separate work. The native CLI stays independent. To continue a CLI-only or recreated job in the app, verify its checkout and explicitly save it with the app adapter first.
+
+If an active checkpoint survives but the local job is missing, verify it against the checkout first. The app can then use `start --recover` with the same task ID and verified job settings. The new job starts at revision 1 with pending checks. Its creation time keeps older job revisions from replacing it. Normal task selection honors jobs closed or reopened through the CLI. GitHub origin URLs with and without a trailing slash identify the same project.
+
+ChatGPT mode works during assistant turns. It has no background save or chat-open hook. It uses milestones and available context warnings, with no assumed token percentage. The native Codex and Claude CLI threshold remains 50% by default.
+
 ## Transparent automatic context rollover
 
 The normal Web-Kit install also installs a small user-level supervisor under `~/.web-kit` and adds its shim directory to the user's shell PATH.

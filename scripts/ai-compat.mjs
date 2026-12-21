@@ -490,7 +490,8 @@ For Web-Kit-managed engineering work:
 
 1. Follow \`.agent-core/rules/workflow.md\` as the single engineering lifecycle, \`.agent-core/rules/efficiency-policy.md\` for proportional execution, \`.agent-core/rules/pre-pr-review.md\` for scope protection and PR readiness, and \`.agent-core/rules/requirements-quality.md\` for acceptance evidence, real tests, and quality reports.
 2. Follow \`.agent-core/rules/repository-navigation.md\` for question-aware repository navigation.
-3. Follow \`.agent-core/rules/context-rollover.md\` for provider-session lifetime and fresh-context handoffs. Automatic rollover is an outer-session concern, not a second engineering workflow.
+3. Follow \`.agent-core/rules/context-rollover.md\` for provider-session lifetime and fresh-context handoffs. Automatic rollover is an outer-session concern, not a second engineering workflow.${assistantName === SHARED_TARGETS.agents[1] ? `
+   **ChatGPT app only.** For implementation or continuation in a confirmed ChatGPT app chat, read \`.agent-core/rules/chatgpt.md\` first. Check for matching progress on entry and save at milestones. Skip this in CLI, supervised/controller sessions, assigned workers, standalone reviews, autofix and explicit PR creation. Missing telemetry alone never selects app mode.` : ""}
 4. Read \`.agent-core/index/project-profile.json\` first for lightweight project routing metadata.
 5. Use \`.agent-core/routing/context-policy.json\` to keep context bounded and activate only the roles/skills needed for the current step.
 6. If \`.agent-core/state/graphify-bootstrap-role.md\` exists, treat it as a **temporary current-AI role** and execute it before normal Graphify-assisted repository work. After the graph is built, follow that role's completion command; successful completion deletes the temporary role.
