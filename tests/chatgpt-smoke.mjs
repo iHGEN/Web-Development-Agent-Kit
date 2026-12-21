@@ -13,6 +13,10 @@ const clone = path.join(tmp, "fresh");
 const adapter = ".agent-core/bin/chatgpt.mjs";
 const native = ".agent-core/bin/work-progress.mjs";
 const env = { ...process.env };
+env.WEB_KIT_USER_HOME = path.join(tmp, "home");
+env.WEB_KIT_HOME = path.join(tmp, "home", ".web-kit");
+env.WEB_KIT_DISABLE_CONTEXT_SUPERVISOR = "1";
+env.WEB_KIT_DISABLE_SHELL_PROFILE = "1";
 delete env.WEB_KIT_CONTEXT_SUPERVISOR_ACTIVE;
 delete env.WEB_KIT_SESSION_CONTROLLER;
 function run(bin, args, options = {}) {
@@ -70,6 +74,12 @@ try {
   assert.doesNotMatch(input, /fixture@|context_percent|context-handoff/);
   assert.ok(Buffer.byteLength(input) <= 8192);
   assert.deepEqual(app("resume"), { result: "verify", reasons: [], checkpoint: packet });
+  for (const url of ["https://github.com/TEAM/Example.git/", "https://github.com/TEAM/Example/",
+    "git@github.com:team/example.git/", "ssh://git@github.com/Team/Example.git/"]) {
+    git("remote", "set-url", "origin", url);
+    assert.deepEqual(app("resume").checkpoint, packet);
+    assert.deepEqual(JSON.parse(run(process.execPath, [adapter, "resume", "--stdin"], { input })).checkpoint, packet);
+  }
   assert.equal(app("resume", "OTHER").result, "none");
   fail(["update", "--task-id", "T1", "--status", "DONE"]);
   assert.deepEqual(app("resume").checkpoint, packet);
@@ -92,7 +102,8 @@ try {
   git("switch", "-q", "main");
   for (const patch of [{ prefix: "app/" }, { status: "UNKNOWN" }, { revision: -1 },
     { task_id: "../escape" }, { task_id: 42 }, { pr_bound: "yes" }, { status: ["DONE"] }, { classification: "UNKNOWN" },
-    { next_action: " " }, { evidence: Array(7).fill("too many") }, { evidence: ["x".repeat(8192)] }]) {
+    { job_created_at: "not a date" }, { next_action: " " },
+    { evidence: Array(7).fill("too many") }, { evidence: ["x".repeat(8192)] }]) {
     fail(["resume", "--stdin"], { input: JSON.stringify({ ...packet, ...patch }) });
   }
 
@@ -128,7 +139,14 @@ try {
   const choices = app("resume");
   assert.equal(choices.result, "select_task");
   assert.deepEqual(choices.tasks.sort(), ["T1", "T2"]);
-  const t2 = fs.readdirSync(dir).find(x => x.endsWith(".1.json"));
+  // The native CLI can close a job without publishing a new app checkpoint.
+  app("start", "--task-id", "CLOSED", "--classification", "SMALL");
+  run(process.execPath, [native, "update", "--task-id", "CLOSED", "--status", "DONE", "--final-validation", "PASS"]);
+  assert.deepEqual(app("resume").tasks.sort(), ["T1", "T2"]);
+  assert.equal(app("resume", "CLOSED").result, "closed");
+  const findPacket = id => fs.readdirSync(dir).find(x =>
+    x.endsWith(".json") && JSON.parse(fs.readFileSync(path.join(dir, x), "utf8")).task_id === id);
+  const t2 = findPacket("T2");
   fs.writeFileSync(path.join(dir, t2), "{");
   fail(["resume", "T2"]);
   assert.equal(app("resume").checkpoint.task_id, "T1");
@@ -140,12 +158,99 @@ try {
   const closed = app("resume", "T2");
   assert.equal(closed.result, "closed");
   assert.equal(closed.checkpoint.next_action, null);
+  fs.unlinkSync(path.join(root, ".agent-core", "state", "jobs", "T2.json"));
+  assert.match(fail(["start", "--recover", "--task-id", "T2", "--pr-bound"]), /Closed task/);
+  assert.equal(app("resume", "T2").result, "closed");
   app("update", "--task-id", "T1", "--status", "DONE", "--final-validation", "PASS");
   assert.equal(app("resume").result, "none");
-  assert.equal(app("resume", "T1").result, "closed");
+  const finished = app("resume", "T1");
+  assert.equal(finished.result, "closed");
+  const finishedJob = read(".agent-core/state/jobs/T1.json");
+  for (const flag of ["--force", "--force=true"]) {
+    assert.match(fail(["start", "--task-id", "T1", "--classification", "SMALL", flag]), /cannot force/);
+    assert.equal(read(".agent-core/state/jobs/T1.json"), finishedJob);
+    assert.deepEqual(app("resume", "T1"), finished);
+  }
   run(process.execPath, [native, "update", "--task-id", "T1", "--reopen", "--status", "FIXING"]);
   assert.equal(app("resume").result, "reconcile");
   assert.equal(app("resume").current_status, "FIXING");
+
+  // A private checkpoint can outlive the ignored local job. Begin a fresh
+  // job only after reconciliation and keep its own revision counter.
+  const lost = "LOST";
+  const startLost = ["--task-id=" + lost, "--classification", "MEDIUM", "--pr-bound", "--high-risk"];
+  app("start", ...startLost, "--title", "Earlier work", "--evidence", "Earlier result");
+  for (let n = 1; n <= 3; n++) app("update", "--task-id", lost, "--next", "Step " + n);
+  const previous = app("resume", lost).checkpoint;
+  assert.equal(previous.revision, 4);
+  const lostFile = path.join(root, ".agent-core", "state", "jobs", lost + ".json");
+  const oldJob = fs.readFileSync(lostFile);
+  fs.unlinkSync(lostFile);
+  assert.deepEqual(app("resume", lost).reasons, ["missing_local_job"]);
+  assert.match(fail(["start", ...startLost]), /--recover/);
+  fail(["start", "--recover", "--task-id", lost, "--classification", "SMALL", "--local-only"]);
+  fail(["start", "--recover", "--task-id", lost, "--classification", "MEDIUM", "--local-only", "--high-risk"]);
+  fail(["start", "--recover", "--task-id", lost, "--classification", "MEDIUM", "--pr-bound"]);
+  assert.ok(!fs.existsSync(lostFile));
+  assert.deepEqual(app("resume", lost).checkpoint, previous);
+  const fresh = app("start", "--recover", ...startLost, "--title", "Reverified work");
+  assert.equal(fresh.revision, 1);
+  assert.equal(fresh.status, "QUEUED");
+  assert.deepEqual(fresh.evidence, []);
+  assert.equal(fresh.pr_bound, true);
+  assert.equal(fresh.high_risk, true);
+  assert.notEqual(fresh.job_created_at, previous.job_created_at);
+  assert.deepEqual(app("resume", lost), { result: "verify", reasons: [], checkpoint: fresh });
+  assert.equal(JSON.parse(fs.readFileSync(lostFile)).final_validation.status, "PENDING");
+  assert.equal(JSON.parse(fs.readFileSync(lostFile)).review.status, "PENDING");
+  fail(["start", "--recover", ...startLost, "--force"]);
+  const updated = app("update", "--task-id", lost, "--next", "Recheck the plan");
+  const newJob = fs.readFileSync(lostFile);
+  fs.writeFileSync(lostFile, oldJob);
+  assert.match(fail(["save", lost]), /newer/);
+  assert.deepEqual(app("resume", lost).checkpoint, updated);
+  fs.writeFileSync(lostFile, newJob);
+  assert.equal(app("resume", lost).result, "verify");
+
+  // Reusing a stale backup must not spend a cycle or replace the stricter
+  // checkpoint, even if a native write reaches the same revision number.
+  app("start", "--task-id", "BACKUP", "--classification", "SMALL");
+  const backupFile = path.join(root, ".agent-core", "state", "jobs", "BACKUP.json");
+  const backup = fs.readFileSync(backupFile);
+  const stricter = app("update", "--task-id", "BACKUP", "--pr-bound", "--next", "Wait for approval");
+  fs.writeFileSync(backupFile, backup);
+  fail(["update", "--task-id", "BACKUP", "--next", "Continue"]);
+  fail(["cycle", "--task-id", "BACKUP", "--kind", "implementation"]);
+  assert.deepEqual(fs.readFileSync(backupFile), backup);
+  run(process.execPath, [native, "update", "--task-id", "BACKUP", "--next", "Continue"]);
+  fail(["save", "BACKUP"]);
+  assert.deepEqual(app("resume", "BACKUP").checkpoint, stricter);
+
+  // A legacy checkpoint carries only the job revision. It can still be
+  // resumed and reconciled after the local job disappears.
+  const latest = findPacket(lost);
+  const { job_created_at, ...legacy } = updated;
+  const legacyName = latest.split(".")[0] + "." + updated.revision + ".json";
+  fs.writeFileSync(path.join(dir, legacyName), JSON.stringify(legacy));
+  fs.unlinkSync(path.join(dir, latest));
+  assert.equal(app("resume", lost).result, "verify");
+  fs.unlinkSync(lostFile);
+  const migrated = app("start", "--recover", ...startLost);
+  assert.equal(migrated.revision, 1);
+  assert.deepEqual(app("resume", lost).checkpoint, migrated);
+  assert.ok(!fs.existsSync(path.join(dir, legacyName)));
+
+  // Older adapters could have committed a replacement job before failing
+  // to save its first revision. Save alone must complete that recovery.
+  app("update", "--task-id", lost, "--next", "Record another milestone");
+  fs.unlinkSync(lostFile);
+  run(process.execPath, [native, "start", ...startLost]);
+  const recreated = fs.readFileSync(lostFile);
+  assert.equal(app("resume", lost).result, "reconcile");
+  assert.equal(app("save", lost).revision, 1);
+  assert.deepEqual(fs.readFileSync(lostFile), recreated);
+  assert.equal(app("resume", lost).result, "verify");
+
   assert.ok(!fs.existsSync(path.join(root, ".agent-core/state/context-handoff.json")));
   assert.ok(!fs.existsSync(path.join(root, ".agent-core/state/context-rollover")));
   console.log("ChatGPT checkpoint smoke passed");

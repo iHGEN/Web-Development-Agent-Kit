@@ -29,7 +29,8 @@ function scope() {
   const prefix = git("rev-parse", "--show-prefix");
   const origin = spawnSync("git", ["config", "--get", "remote.origin.url"], options);
   // Only expose a GitHub slug. Never copy credentials, local paths or arbitrary remote URLs.
-  const match = origin.stdout?.trim().match(/^(?:https:\/\/(?:[^/]*@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([\w.-]+\/[\w.-]+)$/i);
+  const url = origin.stdout?.trim().replace(/\/+$/, "");
+  const match = url?.match(/^(?:https:\/\/(?:[^/]*@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([\w.-]+\/[\w.-]+)$/i);
   const repository = match ? match[1].replace(/\.git$/i, "").toLowerCase() : "local-" + digest(gitDir).slice(0, 16);
   const head = git("rev-parse", "--verify", "HEAD");
   const branch = git("branch", "--show-current") || "detached-" + head;
@@ -51,8 +52,13 @@ function jobFor(id) {
   const file = path.join(".agent-core", "state", "jobs", taskId(id) + ".json");
   if (!fs.existsSync(file)) return null;
   const job = JSON.parse(fs.readFileSync(file, "utf8"));
-  if (job.task_id !== id || !Number.isSafeInteger(job.revision)) throw new Error("Invalid local job.");
+  if (job.task_id !== id || !Number.isSafeInteger(job.revision) || job.revision < 1 ||
+      !validStart(job.created_at) || !statuses.has(job.status)) throw new Error("Invalid local job.");
   return job;
+}
+
+function validStart(value) {
+  return typeof value === "string" && Date.parse(value) > 0;
 }
 
 function validate(packet, current) {
@@ -64,6 +70,7 @@ function validate(packet, current) {
   if (Buffer.byteLength(JSON.stringify(packet)) > limit ||
       typeof packet.head !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(packet.head) ||
       typeof packet.dirty !== "boolean" || !Number.isSafeInteger(packet.revision) || packet.revision < 1 ||
+      (packet.job_created_at !== undefined && !validStart(packet.job_created_at)) ||
       typeof packet.updated_at !== "string" || !Number.isFinite(Date.parse(packet.updated_at)) ||
       typeof packet.title !== "string" || !packet.title.trim() || typeof packet.status !== "string" ||
       !["SMALL", "MEDIUM", "LARGE"].includes(packet.classification) || typeof packet.high_risk !== "boolean" ||
@@ -88,7 +95,7 @@ function readPacket(file, current) {
 function summarize(job, { repository, prefix, branch, head }) {
   const packet = {
     format: "web-kit-chatgpt-v1", repository, prefix, branch, head, dirty: dirty(),
-    task_id: job.task_id, revision: job.revision, updated_at: job.updated_at,
+    task_id: job.task_id, job_created_at: job.created_at, revision: job.revision, updated_at: job.updated_at,
     title: job.title, classification: job.classification, high_risk: job.high_risk, pr_bound: job.pr_bound,
     status: job.status, current_agent: job.current_agent, evidence: [],
     next_action: closed.has(job.status) ? null : job.next_action,
@@ -103,24 +110,102 @@ function summarize(job, { repository, prefix, branch, head }) {
   return packet;
 }
 
-// Distinct job revisions use distinct files. An interrupted or slower writer
-// cannot strand a lock or replace a newer revision. Ignore unpublished temps.
+// Each work-progress job has an immutable creation time. Revisions restart
+// at 1 when that job is lost and recreated. Order by creation time first so
+// a delayed writer from the old job cannot supersede a newer checkpoint.
+// Existing v1 checkpoints used only the revision in their filenames.
 function packetName(packet) {
-  return digest(packet.task_id) + "." + packet.revision + ".json";
+  const start = packet.job_created_at ? Date.parse(packet.job_created_at) + "." : "";
+  return digest(packet.task_id) + "." + start + packet.revision + ".json";
 }
 
 function latestFiles(dir, selection) {
   const wanted = selection && digest(taskId(selection));
   const latest = new Map();
-  for (const name of fs.readdirSync(dir)) {
-    const match = /^([a-f0-9]{64})\.([1-9]\d{0,15})\.json$/.exec(name);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) continue;
+    const { name } = entry;
+    const match = /^([a-f0-9]{64})\.(?:([1-9]\d{0,15})\.)?([1-9]\d{0,15})\.json$/.exec(name);
     if (!match || (wanted && match[1] !== wanted)) continue;
-    const revision = Number(match[2]);
-    if (revision > (latest.get(match[1])?.revision ?? 0)) {
-      latest.set(match[1], { revision, file: path.join(dir, name) });
+    const start = Number(match[2] ?? 0);
+    const revision = Number(match[3]);
+    const last = latest.get(match[1]);
+    if (!last || start > last.start || (start === last.start && revision > last.revision)) {
+      latest.set(match[1], { start, revision, file: path.join(dir, name) });
     }
   }
   return [...latest.values()];
+}
+
+class CheckpointConflict extends Error {}
+
+function checkRequirements(previous, settings) {
+  const sizes = ["SMALL", "MEDIUM", "LARGE"];
+  if ((previous.pr_bound && !settings.pr_bound) || (previous.high_risk && !settings.high_risk) ||
+      sizes.indexOf(settings.classification) < sizes.indexOf(previous.classification)) {
+    throw new CheckpointConflict("Preserve classification, --high-risk and --pr-bound requirements.");
+  }
+}
+
+function checkRecovery(previous, settings) {
+  if (closed.has(previous.status)) throw new CheckpointConflict("Closed task. Use a new task ID for new work.");
+  checkRequirements(previous, settings);
+}
+
+// Follow work-progress's first-value convention for both --name and --name=value.
+function option(name) {
+  const i = args.findIndex(arg => arg === name || arg.startsWith(name + "="));
+  if (i < 0) return undefined;
+  return args[i] === name ? args[i + 1] : args[i].slice(name.length + 1);
+}
+
+function prepareChange(current, recovery) {
+  if (command === "start" && args.some(arg => /^--force(=|$)/.test(arg))) {
+    throw new Error("ChatGPT start cannot force a replacement. Reconcile the existing task or choose a new task ID.");
+  }
+  const id = taskId(option("--task-id")?.trim());
+  const job = jobFor(id);
+  const { dir } = current;
+  if (fs.existsSync(dir) && !fs.lstatSync(dir).isDirectory()) throw new Error("Invalid checkpoint directory.");
+  const [previous] = fs.existsSync(dir) ? latestFiles(dir, id) : [];
+  if (command !== "start") {
+    if (!job) throw new Error("Missing local job. Reconcile before updating.");
+    return checkOrder(current, previous, job);
+  }
+  if (job) throw new Error("Local job exists. Reconcile it and save without restarting.");
+  if (!previous) {
+    if (recovery) throw new Error("No local checkpoint to recover. Verify the task before using ordinary start.");
+    return;
+  }
+  if (!recovery) throw new Error("Missing local job. Run resume, reconcile this task, then use start --recover.");
+  checkRecovery(readPacket(previous.file, current), {
+    classification: (option("--classification") || "MEDIUM").toUpperCase(),
+    high_risk: args.includes("--high-risk") || option("--risk")?.toLowerCase() === "high",
+    pr_bound: args.includes("--pr-bound"),
+  });
+}
+
+function checkOrder(current, previous, job, repair = false) {
+  if (!previous) return;
+  const start = Date.parse(job.created_at);
+  const conflict = new CheckpointConflict("Checkpoint is newer than this job or conflicts with it. Reconcile the local job first.");
+  if (previous.start > start || (previous.start === start && previous.revision > job.revision)) throw conflict;
+  let prior;
+  try { prior = readPacket(previous.file, current); }
+  catch (error) {
+    // An explicit save can repair truncated JSON for this exact job and revision.
+    if (repair && previous.start === start && previous.revision === job.revision && error instanceof SyntaxError) return;
+    throw error;
+  }
+  if (previous.start < start && start > Date.parse(prior.updated_at)) return checkRecovery(prior, job);
+  // Compare with the live job *before* charging a cycle or incrementing an
+  // older backup to the revision of a valid checkpoint. Support v1 files.
+  if ((previous.start && previous.start !== start) || previous.revision > job.revision ||
+      Date.parse(prior.updated_at) > Date.parse(job.updated_at) ||
+      (previous.revision === job.revision && (prior.updated_at !== job.updated_at || prior.status !== job.status))) {
+    throw conflict;
+  }
+  checkRequirements(prior, job);
 }
 
 function save(current, id) {
@@ -131,7 +216,7 @@ function save(current, id) {
   if (!job) throw new Error("Missing local job.");
   const packet = validate(summarize(job, current), current);
   const [previous] = latestFiles(dir, id);
-  if (previous && previous.revision > packet.revision) throw new Error("Checkpoint is newer than this job.");
+  checkOrder(current, previous, job, command === "save");
   const file = path.join(dir, packetName(packet));
   const tmp = file + "." + randomUUID();
   try {
@@ -140,7 +225,7 @@ function save(current, id) {
   } finally {
     fs.rmSync(tmp, { force: true });
   }
-  if (previous && previous.revision < packet.revision) {
+  if (previous && previous.file !== file) {
     try { fs.rmSync(previous.file, { force: true }); }
     catch { console.error("Older checkpoint retained. The newest revision takes priority."); }
   }
@@ -168,7 +253,7 @@ function resume(current, selection) {
     for (const { file } of latestFiles(dir, selection)) {
       try {
         const item = readPacket(file, current);
-        if (selection || !closed.has(item.status) || (jobFor(item.task_id)?.revision ?? 0) > item.revision) {
+        if (selection || !closed.has(jobFor(item.task_id)?.status ?? item.status)) {
           candidates.push(item);
         }
       } catch (error) {
@@ -184,7 +269,8 @@ function resume(current, selection) {
   const job = jobFor(packet.task_id);
   const reasons = [];
   if (!job) reasons.push("missing_local_job");
-  else if (job.revision !== packet.revision || job.updated_at !== packet.updated_at ||
+  else if ((packet.job_created_at && packet.job_created_at !== job.created_at) ||
+           job.revision !== packet.revision || job.updated_at !== packet.updated_at ||
            job.status !== packet.status) reasons.push("job_changed");
   if (packet.head !== current.head) reasons.push("head_changed");
   if (packet.dirty || dirty()) reasons.push("verify_worktree");
@@ -205,12 +291,17 @@ try {
   else if (["start", "update", "cycle"].includes(command)) {
     if (args.includes("--help") || args.includes("-h")) throw new Error("Use work-progress.mjs help for task arguments.");
     if (args.some(a => /^--project(=|$)/.test(a))) throw new Error("Run from the project root without --project.");
-    const run = spawnSync(process.execPath, [progress, command, ...args], { ...options, maxBuffer: 16 * 1024 * 1024 });
+    const recovery = command === "start" && args[0] === "--recover";
+    if (!recovery && args.includes("--recover")) throw new Error("Use start --recover before task arguments.");
+    prepareChange(current, recovery);
+    const run = spawnSync(process.execPath, [progress, command, ...args.slice(recovery ? 1 : 0)], { ...options, maxBuffer: 16 * 1024 * 1024 });
     if (run.error || run.status !== 0) throw run.error || new Error(run.stderr.trim());
     wroteJob = true;
     save(current, JSON.parse(run.stdout).task_id);
   } else throw new Error("Use resume [TASK|--stdin], save TASK, or start/update/cycle with work-progress arguments.");
 } catch (error) {
-  console.error(wroteJob ? "Job already recorded. Retry save only:" : "ChatGPT checkpoint:", error.message);
+  const prefix = error instanceof CheckpointConflict ? "ChatGPT checkpoint conflict:" :
+    wroteJob ? "Job already recorded. Retry save only:" : "ChatGPT checkpoint:";
+  console.error(prefix, error.message);
   process.exitCode = 1;
 }
