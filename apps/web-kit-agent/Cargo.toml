@@ -19,3 +19,7 @@ strip = true
 lto = "thin"
 codegen-units = 1
 opt-level = "s"
+
+[[example]]
+name = "web-kit-acceptance"
+path = "acceptance/src/main.rs"
