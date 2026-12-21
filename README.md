@@ -407,6 +407,8 @@ The [app rule](pack/rules/chatgpt.md) uses the existing job tracker. The app ada
 
 The checkpoint includes the goal, task status, recent evidence, branch, commit, dirty flag and next action. It cannot carry unsaved code across machines. A changed commit, dirty checkout or missing job requires reconciliation. The adapter never restores approval or validation state.
 
+Each app task ID belongs to one repository, subdirectory and branch in the worktree. Switching branches or changing the project’s origin cannot silently transfer that job. Use a different task ID for separate work. The native CLI stays independent. To continue a CLI-only or recreated job in the app, verify its checkout and explicitly save it with the app adapter first.
+
 If an active checkpoint survives but the local job is missing, verify it against the checkout first. The app can then use `start --recover` with the same task ID and verified job settings. The new job starts at revision 1 with pending checks. Its creation time keeps older job revisions from replacing it. Normal task selection honors jobs closed or reopened through the CLI. GitHub origin URLs with and without a trailing slash identify the same project.
 
 ChatGPT mode works during assistant turns. It has no background save or chat-open hook. It uses milestones and available context warnings, with no assumed token percentage. The native Codex and Claude CLI threshold remains 50% by default.

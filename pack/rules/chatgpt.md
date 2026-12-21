@@ -17,6 +17,8 @@ If a local job already exists, reconcile that job before using `save TASK-ID`. I
 
 ## Save automatically during work
 
+Keep each app task ID on its original repository, project subdirectory and branch. The adapter records that scope in the worktree's private Git metadata. If the checkout changes, return to the original scope or create a separate task with a new ID. A task created solely by the CLI has no app binding. Before continuing it in this app, verify the job belongs to this checkout and run `node .agent-core/bin/chatgpt.mjs save TASK-ID` once to bind it. Also verify and save before updating if the native job was recreated or an older checkpoint lacks a job creation time. Reading a portable record never claims a task.
+
 The assistant handles saving without a user reminder. From the installed project root, use `node .agent-core/bin/chatgpt.mjs` in place of `node .agent-core/bin/work-progress.mjs` for tracked **start**, **update** and **cycle** calls. Use the same arguments without `--project`. Each successful call prints a compact checkpoint and stores it privately under the worktree's Git directory. Use the normal commands for other operations, then `node .agent-core/bin/chatgpt.mjs save TASK-ID` to refresh from the job. If a job was recorded and only saving failed, retry only the save.
 
 - Save at meaningful implementation, decision, validation and blocker changes, before large reads or expected compaction, and before yielding or finishing if anything changed. Combine related edits. Keep one current summary per task.
