@@ -35,11 +35,19 @@ const run = (...args) => call(process.execPath, [bin, ...args, "--project", proj
 const fail = (...args) => call(process.execPath, [bin, ...args, "--project", project], true);
 const readJob = (id) => JSON.parse(fs.readFileSync(path.join(project, ".agent-core", "state", "jobs", id + ".json"), "utf8"));
 
+// Stand-in for the separate validator session used by formal local work.
+const validator = path.join(project, "..", path.basename(project) + "-validator.mjs");
+fs.writeFileSync(validator, 'console.log(JSON.stringify({ is_error: false, result: JSON.stringify({ requirements: [{ id: "REQ-101", status: "PASS", reason: "present", evidence: [{ file: "Dockerfile", quote: "FROM node:22" }] }], unfinished: [], summary: "checked" }) }));\n');
+process.env.WEB_KIT_VALIDATOR_CLAUDE_BIN = validator;
+
 // SMALL stays fast and needs no formal spec.
 run("start", "--task-id", "SMALL", "--classification", "SMALL", "--title", "Small fix");
 run("update", "--task-id", "SMALL", "--status", "IMPLEMENTING", "--agent", "frontend-developer", "--files-changed", "1");
 run("requirement-add", "--task-id", "SMALL", "--id", "REQ-001", "--description", "Update label", "--acceptance", "Label matches request");
-run("requirement-verify", "--task-id", "SMALL", "--id", "REQ-001", "--result", "PASS", "--manual", "--evidence", "Manual UI screenshot confirmed");
+fail("update", "--task-id", "SMALL", "--final-validation", "PASS", "--status", "DONE", "--evidence", "Nothing was changed");
+fs.appendFileSync(sample, 'console.log("label");\n');
+assert(run("check-run", "--task-id", "SMALL", "--script", "test").status === "PASS", "SMALL check should pass");
+run("requirement-verify", "--task-id", "SMALL", "--id", "REQ-001", "--result", "PASS", "--check-script", "test", "--evidence", "Label test passed");
 run("update", "--task-id", "SMALL", "--final-validation", "PASS", "--status", "DONE", "--evidence", "Validated trivial request");
 assert(readJob("SMALL").status === "DONE", "SMALL was unnecessarily blocked by a formal spec gate");
 
@@ -47,6 +55,8 @@ assert(readJob("SMALL").status === "DONE", "SMALL was unnecessarily blocked by a
 // another agent authored the final fix. An unrelated reviewer is still allowed.
 run("start", "--task-id", "MULTI-AUTHOR", "--classification", "SMALL");
 run("update", "--task-id", "MULTI-AUTHOR", "--status", "IMPLEMENTING", "--agent", "developer-a");
+fail("update", "--task-id", "MULTI-AUTHOR", "--status", "FIXING", "--agent", "developer-b");
+run("handoff", "--task-id", "MULTI-AUTHOR", "--from", "developer-a", "--to", "developer-b", "--unfinished", "The fix itself");
 run("update", "--task-id", "MULTI-AUTHOR", "--status", "FIXING", "--agent", "developer-b");
 run("update", "--task-id", "MULTI-AUTHOR", "--status", "FIXING", "--agent", "developer-b");
 assert(JSON.stringify(readJob("MULTI-AUTHOR").implementation.authors) === JSON.stringify(["developer-a", "developer-b"]),
@@ -71,6 +81,7 @@ run("update", "--task-id", "LEGACY-AUTHOR", "--status", "IMPLEMENTING", "--agent
 const legacyFile = path.join(project, ".agent-core", "state", "jobs", "LEGACY-AUTHOR.json");
 const legacyJob = readJob("LEGACY-AUTHOR");
 delete legacyJob.implementation.authors;
+delete legacyJob.proof; // Older jobs have no starting snapshot and keep their earlier rules.
 fs.writeFileSync(legacyFile, JSON.stringify(legacyJob, null, 2) + "\n");
 run("update", "--task-id", "LEGACY-AUTHOR", "--status", "FIXING", "--agent", "later-fixer");
 assert(JSON.stringify(readJob("LEGACY-AUTHOR").implementation.authors) === JSON.stringify(["original-author", "later-fixer"]),
@@ -178,6 +189,8 @@ assert(run("check-run", "--task-id", "FORMAL", "--script", "test").status === "P
 assert(run("check-run", "--task-id", "FORMAL", "--script", "fail").status === "PASS", "Repaired check should pass");
 run("requirement-verify", "--task-id", "FORMAL", "--id", "REQ-101", "--result", "PASS", "--check-script", "test", "--evidence", "Tested current source and acceptance");
 run("quality-review", "--task-id", "FORMAL", "--reviewer", "code-reviewer", "--result", "PASS", "--evidence", "Reviewed post-fix code and test results");
+assert(run("report", "--task-id", "FORMAL").engineering_quality.gate === "BLOCKED", "Formal local work completed without the independent validator");
+run("validate-work", "--task-id", "FORMAL", "--provider", "claude");
 // Every MDX/schema/proto/SVG/Dockerfile edit must invalidate the passing check and reviewer snapshot.
 for (const [relative, original] of sourceInputs) {
   const file = path.join(project, relative);
@@ -196,11 +209,12 @@ assert(run("report", "--task-id", "FORMAL").engineering_quality.gate === "PASS",
 fail("benchmark", "--task-id", "FORMAL", "--against", "SMALL");
 // Fixture telemetry is explicitly supplied here to exercise the comparison; production must only report observed values.
 for (const [id, elapsed] of [["BENCH-A", "1000"], ["BENCH-B", "1500"]]) {
-  if (id === "BENCH-B") fs.appendFileSync(sample, "\nconsole.log('subsequent legitimate feature');\n");
   run("start", "--task-id", id, "--classification", "SMALL");
+  fs.appendFileSync(sample, "\nconsole.log('legitimate feature " + id + "');\n");
+  run("check-run", "--task-id", id, "--script", "test");
   run("requirement-add", "--task-id", id, "--id", "REQ-001", "--description", "Simple behavior", "--acceptance", "Manual proof");
   run("cycle", "--task-id", id, "--kind", "implementation", "--elapsed-ms", elapsed, "--evidence", "Fixture cycle timing");
-  run("requirement-verify", "--task-id", id, "--id", "REQ-001", "--result", "PASS", "--manual", "--evidence", "Fixture acceptance verified");
+  run("requirement-verify", "--task-id", id, "--id", "REQ-001", "--result", "PASS", "--check-script", "test", "--evidence", "Fixture acceptance verified");
   run("update", "--task-id", id, "--status", "DONE", "--final-validation", "PASS", "--evidence", "Fixture complete");
 }
 const benchmark = run("benchmark", "--task-id", "BENCH-A", "--against", "BENCH-B");

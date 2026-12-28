@@ -62,6 +62,7 @@ jobs:
           node --check pack/rules/graphify-refresh.mjs
           node --check pack/runtime/quality-pipeline.mjs
           node --check tests/quality-pipeline-smoke.mjs
+          node --check tests/proof-of-done-smoke.mjs
           node --check pack/runtime/session-controller.mjs
           node --check pack/runtime/context-supervisor.mjs
           node --check pack/runtime/provider-bridge.mjs
@@ -318,6 +319,7 @@ jobs:
           set -euo pipefail
           node tests/work-progress-smoke.mjs
           node tests/quality-pipeline-smoke.mjs
+          node tests/proof-of-done-smoke.mjs
 
       - name: Assert Python was never invoked
         shell: bash

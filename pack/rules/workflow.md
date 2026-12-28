@@ -425,6 +425,16 @@ changes-review route, **before** marking the task done/opening a PR:
 
 This applies to all PR-bound task sizes and does not authorize a PR, push, or merge by itself. Follow the project's CI/CD ownership policy; do not manually dispatch GitHub Actions merely because a local readiness gate exists.
 
+**Proof of done for tasks that are not PR-bound.** Saying a task is finished does not finish it. `DONE` requires all of:
+
+- a project file really changed since `start` (typed file and test counts are ignored);
+- no executed check last failed, and the project's tests passed on the current code when it has tests;
+- a passing `validate-work` session for `MEDIUM`, `LARGE` and high-risk tasks, for any task passed between agents, for any requirement verified with `--manual`, and when no executed check exists.
+
+**Handoffs between agents.** When a different agent continues the implementation, including on PR-bound tasks, the previous agent's step is verified first with `work-progress.mjs handoff`. A claim without a matching change is rejected and stays with the agent that made it. Hand over incomplete work with `--unfinished "<what is missing>"`; never describe it as done.
+
+Pass the user's own words to `start --request "<original request>"` so the validator judges what was asked. A `FAIL` lists what is missing: fix it, rerun the checks, then validate again. If it cannot be fixed, tell the user what is unfinished. `--review-only` is for tasks that change nothing and is reported as `NOT_APPLICABLE`.
+
 The standalone changes-review command does not register an implementation or review-delivery task. An implementation job may be `DONE` only when:
 
 - requested behavior is implemented;

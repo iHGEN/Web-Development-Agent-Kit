@@ -52,6 +52,9 @@ assert(small.governance.plan_required === false, "SMALL unexpectedly requires pl
 assert(small.governance.plan_validator_required === false, "SMALL unexpectedly requires Plan Validator");
 failCmd("update", "--task-id", "TASK-SMALL", "--status", "PLANNING");
 
+cmd("update", "--task-id", "TASK-SMALL", "--status", "IMPLEMENTING", "--implementation-total", "4", "--implementation-completed", "4", "--files-changed", "9", "--evidence", "claimed only");
+assert(readJson(jobFile("TASK-SMALL")).progress <= 5, "typed numbers created progress without a file change");
+fs.writeFileSync(path.join(project, "feature.mjs"), "export const ready = true;\n");
 cmd(
   "update", "--task-id", "TASK-SMALL", "--status", "IMPLEMENTING", "--agent", "backend-developer",
   "--implementation-total", "4", "--implementation-completed", "2", "--files-changed", "3",
@@ -79,6 +82,9 @@ cmd(
 cmd("cycle", "--task-id", "TASK-SMALL", "--kind", "review", "--evidence", "diff review passed");
 cmd("update", "--task-id", "TASK-SMALL", "--status", "REVIEWING", "--review", "PASS", "--evidence", "review passed");
 cmd("cycle", "--task-id", "TASK-SMALL", "--kind", "validation", "--evidence", "final behavior verified");
+failCmd("update", "--task-id", "TASK-SMALL", "--status", "DONE", "--final-validation", "PASS", "--evidence", "no executed check");
+cmd("check-require", "--task-id", "TASK-SMALL", "--id", "feature", "--command", process.execPath, "--arg", "feature.mjs");
+cmd("check-run", "--task-id", "TASK-SMALL", "--check", "feature");
 cmd("update", "--task-id", "TASK-SMALL", "--status", "DONE", "--final-validation", "PASS", "--evidence", "final validation passed and original request satisfied");
 small = readJson(jobFile("TASK-SMALL"));
 assert(small.status === "DONE" && small.progress === 100, "SMALL job did not reach evidence-backed DONE");

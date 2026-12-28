@@ -5,6 +5,7 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { createQuality, ensureQuality, assertSpecificationReady, evaluateQuality, invalidateReview, QUALITY_COMMANDS, runQualityCommand } from "./quality-pipeline.mjs";
+import { assertHandoff, captureBaseline, measureChanges } from "./proof-of-done.mjs";
 import { runSpecKitImport, assertSpecKitArtifactsCurrent } from "./speckit-handoff.mjs";
 
 const CLASSIFICATIONS = new Set(["SMALL", "MEDIUM", "LARGE"]);
@@ -258,6 +259,8 @@ function actionKeyArg(args) {
 function phaseCompletion(job) {
   const discovery = statusAtOrAfter(job.status, "IMPLEMENTING") || job.status === "PLANNING" ? 1 : job.status === "DISCOVERING" ? 0.5 : 0;
   const planning = !job.governance.plan_required ? 1 : planReady(job) ? 1 : (job.plan?.bullets || 0) > 0 ? 0.5 : 0;
+  // Typed counters cannot create progress on a task whose files have not changed.
+  if (job.proof?.required && !job.evidence.files_changed) return { discovery, planning, implementation: 0, testing: 0, review: 0, validation: 0 };
   const implementation = job.implementation.total > 0
     ? clamp(job.implementation.completed / job.implementation.total, 0, 1)
     : job.evidence.files_changed > 0 ? clamp(0.20 + job.evidence.files_changed * 0.05, 0, 0.55) : 0;
@@ -353,6 +356,8 @@ function writeJob(project, job) {
           completed_at: nowIso(),
           source_digest: verdict.source_digest,
           change_digest: verdict.change_digest || null,
+          files_changed: verdict.files_changed || null,
+          proof_of_done: job.proof?.required ? "VERIFIED" : "NOT_APPLICABLE",
           gate: "PASS",
           acceptance_verified: verdict.total > 0 && verdict.total === verdict.verified,
           requirements_verified: verdict.verified,
@@ -422,9 +427,12 @@ function start(project, args) {
     schema_version: 3,
     task_id: taskId,
     title: getArg(args, "--title") || taskId,
+    request: getArg(args, "--request") || null,
     classification,
     high_risk: highRisk,
     pr_bound: prBound,
+    // A review-only task promises no code change, and is reported that way.
+    proof: hasArg(args, "--review-only") ? { required: false, reason: "review-only" } : { required: true, baseline: captureBaseline(project) },
     status: "QUEUED",
     progress: 0,
     current_agent: null,
@@ -534,6 +542,7 @@ function update(project, args) {
   if (agent) {
     job.current_agent = agent;
     if (["IMPLEMENTING", "FIXING"].includes(job.status)) {
+      assertHandoff(job, agent);
       recordImplementationAuthor(job, agent);
     }
   }
@@ -553,13 +562,17 @@ function update(project, args) {
     if (value !== null) job.evidence[field] = Math.max(0, Math.floor(value));
   }
   if (job.evidence.tests_total && job.evidence.tests_passing > job.evidence.tests_total) throw new Error("tests passing cannot exceed tests total");
+  if (job.proof?.required) job.evidence.files_changed = measureChanges(project, job.proof.baseline).files.length;
   const build = getArg(args, "--build");
   if (build) job.evidence.build = String(build).toUpperCase();
 
   if (job.status === "DONE" && job.final_validation.status !== "PASS") throw new Error("Invariant violation: DONE requires final validation PASS.");
   appendEvidence(job, getAllArgs(args, "--evidence"), reopening ? "reopen" : "update");
   if (hasArg(args, "--replan")) job.metrics.replans += 1;
-  if (hasArg(args, "--handoff")) job.metrics.handoffs += 1;
+  if (hasArg(args, "--handoff")) {
+    if (job.proof?.required) throw new Error("--handoff only counted a claim. Use the handoff command, which verifies the step.");
+    job.metrics.handoffs += 1;
+  }
   writeJob(project, job);
   return job;
 }
@@ -636,7 +649,10 @@ function cycle(project, args) {
     job.status = "IMPLEMENTING";
     job.current_phase = "IMPLEMENTING";
   }
-  if (kind === "implementation") recordImplementationAuthor(job, job.current_agent);
+  if (kind === "implementation") {
+    assertHandoff(job, job.current_agent);
+    recordImplementationAuthor(job, job.current_agent);
+  }
 
   const m = job.metrics;
   for (const [field, value] of Object.entries(reported)) m[field] += value;
@@ -727,7 +743,7 @@ function show(project, args) {
   };
 }
 function printHelp() {
-  console.log(`Web Kit Work Progress\n\nCommands:\n  start --task-id <id> --classification SMALL|MEDIUM|LARGE [--title <text>] [--high-risk] [--pr-bound|--local-only|--review-only]\n  update --task-id <id> [--status IMPLEMENTING] [--agent <role>] [--implementation-total N] [--implementation-completed N]\n         [--files-changed N] [--tests-added N] [--tests-total N] [--tests-passing N] [--build PASS|FAIL]\n         [--plan-status APPROVED] [--plan-bullets N] [--plan-version N] [--review PASS|FAIL] [--final-validation PASS|FAIL]\n         [--evidence <text>]... [--next <text>] [--replan] [--handoff] [--reopen] [--pr-bound]\n  plan-validate --task-id <id> --result APPROVED|REVISE|REJECTED --validator <independent-role> --evidence <text>...\n  cycle --task-id <id> --kind discovery|planning|routing|implementation|testing|review|validation|prose [--evidence <text>]...
+  console.log(`Web Kit Work Progress\n\nCommands:\n  start --task-id <id> --classification SMALL|MEDIUM|LARGE [--title <text>] [--request <original-user-request>] [--high-risk] [--pr-bound|--local-only|--review-only]\n  update --task-id <id> [--status IMPLEMENTING] [--agent <role>] [--implementation-total N] [--implementation-completed N]\n         [--files-changed N] [--tests-added N] [--tests-total N] [--tests-passing N] [--build PASS|FAIL]\n         [--plan-status APPROVED] [--plan-bullets N] [--plan-version N] [--review PASS|FAIL] [--final-validation PASS|FAIL]\n         [--evidence <text>]... [--next <text>] [--replan] [--handoff] [--reopen] [--pr-bound]\n  plan-validate --task-id <id> --result APPROVED|REVISE|REJECTED --validator <independent-role> --evidence <text>...\n  cycle --task-id <id> --kind discovery|planning|routing|implementation|testing|review|validation|prose [--evidence <text>]...
         [--action-key <operation-id> --outcome progress|no-progress] [--tool-calls N] [--elapsed-ms N]
         [--input-tokens N] [--output-tokens N]\n  project-update --area <name> --progress <0..100> --evidence <text> [--status <status>] [--weight N]\n  show [--task-id <id>]
   spec-set --task-id <id> --file <project-relative-spec.md>
@@ -738,6 +754,11 @@ function printHelp() {
   check-require --task-id <id> --script <npm-script-name>
   check-require --task-id <id> --id <check-id> --command <executable> [--arg <argument>]...
   check-run --task-id <id> --script <npm-script-name>|--check <check-id>
+  validate-work --task-id <id> [--provider auto|codex|claude] [--timeout-minutes N]
+      Runs a separate read-only AI session that checks the real change. No result can be typed in.
+  handoff --task-id <id> --from <agent> --to <agent> --step <what-was-finished> [--file <changed-file>]... [--provider <name>]
+  handoff --task-id <id> --from <agent> --to <agent> --unfinished <what-is-missing>
+      Another agent cannot continue the implementation until the step is verified or handed over as unfinished.
   requirement-verify --task-id <id> --id REQ-001 --result PASS|FAIL --check-script <script>|--manual --evidence <text>
   quality-review --task-id <id> --report <code-review-run-artifact>
   quality-review --task-id <id> --reviewer <role> --result PASS|FAIL|BLOCKED --evidence <text> (non-PR attestation only)
@@ -769,6 +790,7 @@ try {
     else if (QUALITY_COMMANDS.has(command)) result = runQualityCommand(project, command, args.slice(1), loadJob, writeJob);
     else throw new Error(`Unknown command: ${command}`);
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    if ((command === "validate-work" && result.status !== "PASS") || (command === "handoff" && result.status === "REJECTED")) process.exitCode = 1;
   }
 } catch (error) {
   console.error(`Work Progress error: ${error.message}`);

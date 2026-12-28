@@ -9,6 +9,8 @@ import { captureReviewSnapshot, reviewContextDigest, validateReviewArtifact,
   readSpecificationFile as relativeSafeFile, specificationDigest as specDigest } from "./review-contract.mjs";
 import { resolveCheckCommand } from "./check-command.mjs";
 import { assertSpecKitArtifactsCurrent } from "./speckit-artifacts.mjs";
+import { captureBaseline, contractDigest, measureChanges, proofReasons, validationReasons } from "./proof-of-done.mjs";
+import { requirementsForStep, validateWork } from "./work-validator.mjs";
 
 // Runtime and deployment inputs, not just conventional JS/TS suffixes.
 const SOURCE_EXTENSIONS = new Set([
@@ -266,13 +268,16 @@ export function evaluateQuality(job, project) {
       acceptanceReasons.push(req.id + " lacks passing verification evidence.");
     }
   }
-  if (!formal && !contract && scope.status === "NOT_REQUIRED") return {
+  // PR-bound work has its own diff, check and reviewer gate below. Every other
+  // task that changes code must prove the change instead of describing it.
+  const proof = job.proof?.required === true && !prBound;
+  if (!formal && !contract && !proof && scope.status === "NOT_REQUIRED") return {
     ok: true, reasons: [], requirements_ok: null, requirements_reasons: [],
     required: false, verified: 0, total: 0, scope_status: "NOT_REQUIRED", change_digest: null,
     review_artifact_current: null,
   };
   let digest;
-  if (formal || contract || prBound) {
+  if (formal || contract || prBound || proof) {
     try { digest = sourceDigest(project); }
     catch (error) { acceptanceReasons.push("Unable to fingerprint current source: " + error.message); }
   }
@@ -298,6 +303,13 @@ export function evaluateQuality(job, project) {
     if (!executedCheckCurrent(check, digest, scope, prBound) || check.definition_digest !== checkDefinitionDigest(required)) {
       reasons.push("Required check has no current successful execution: " + required.id);
     }
+  }
+  let changes = null;
+  if (proof && digest) {
+    const result = proofReasons({ job, project, digest, checks: lastChecks(quality), scripts });
+    changes = result.changes;
+    reasons.push(...result.reasons);
+    if (result.needsValidator) reasons.push(...validationReasons(job, changes, digest));
   }
   if (formal || prBound) {
     const relevant = Object.keys(scripts).filter((s) => /^(test([:_-].*)?|build|lint|typecheck|type-check)$/.test(s));
@@ -341,7 +353,8 @@ export function evaluateQuality(job, project) {
     reasons,
     requirements_ok: acceptanceReasons.length === 0,
     requirements_reasons: acceptanceReasons,
-    required: formal || contract || prBound,
+    required: formal || contract || prBound || proof,
+    files_changed: changes ? changes.files.map(change => change.file) : null,
     verified: quality.requirements.filter((r) => r.verification?.status === "PASS" && r.verification?.source_digest === digest).length,
     total: quality.requirements.length,
     source_digest: digest || null,
@@ -414,6 +427,8 @@ function report(job, project) {
         && evaluation.review_artifact_current === true) : null,
       executed_checks: checks.map((c) => ({ script: c.script, status: c.status, exit_code: c.exit_code, elapsed_ms: c.elapsed_ms, source_current: c.source_digest === evaluation.source_digest })),
       independent_review: quality.code_review.status,
+      proof_of_done: job.proof ? { required: job.proof.required && !job.pr_bound, files_changed: evaluation.files_changed ?? null } : null,
+      work_validation: quality.work_validation || null,
       review_run: quality.review_attempt || null,
       review_report: quality.code_review.report_path || null,
       review_provenance: quality.code_review.provenance || null,
@@ -442,7 +457,7 @@ function report(job, project) {
 function formalOrRequirements(job) { return Boolean(job.pr_bound || job.quality.required || job.quality.requirements.length); }
 export const QUALITY_COMMANDS = new Set([
   "spec-set", "requirement-add", "requirement-revise", "spec-validate", "requirement-verify",
-  "check-require", "check-run", "quality-review", "report", "audit", "benchmark",
+  "check-require", "check-run", "validate-work", "handoff", "quality-review", "report", "audit", "benchmark",
 ]);
 export function runQualityCommand(project, command, args, loadJob, writeJob) {
   if (command === "benchmark") {
@@ -642,6 +657,91 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     }
     if (!written) throw new Error("Could not reconcile concurrent check results.");
     return { task_id: job.task_id, script, status, exit_code: child.status ?? null, elapsed_ms: record.elapsed_ms, error: record.error, output_tail: String(child.stdout || child.stderr || "").slice(-2000) };
+  } else if (command === "validate-work") {
+    // There is deliberately no option to type a result: only a separate session can produce one.
+    if (["--result", "--evidence", "--validator"].some(name => args.some(value => value === name || value.startsWith(name + "=")))) {
+      throw new Error("validate-work runs a separate validator; it does not accept a claimed result.");
+    }
+    if (!job.proof?.baseline) throw new Error("This task has no starting snapshot, so its work cannot be validated. Start a new task for further work.");
+    if (job.pr_bound) throw new Error("PR-bound work is validated by code-review.mjs; run that instead.");
+    const minutes = Number(arg(args, "--timeout-minutes") || 15);
+    if (!(minutes > 0 && minutes <= 60)) throw new Error("--timeout-minutes must be between 1 and 60.");
+    const digest = sourceDigest(project);
+    const contract = contractDigest(job);
+    const early = proofReasons({ job, project, digest, checks: lastChecks(quality), scripts: packageScripts(project) });
+    const result = early.reasons.length
+      // No AI session is needed to reject work that did not happen or does not pass its tests.
+      ? { status: "FAIL", kind: "measured", provider: null, reasons: early.reasons, requirements: [], unfinished: [], summary: "Rejected by measurement.", at: now() }
+      : validateWork({ job, project, changes: early.changes, checks: early.passing, provider: arg(args, "--provider") || "auto", timeout: minutes * 60000 });
+    const record = { ...result, source_digest: digest, change_digest: early.changes?.digest || null, contract_digest: contract };
+    if (sourceDigest(project) !== digest || (early.changes && measureChanges(project, job.proof.baseline).digest !== early.changes.digest)) {
+      Object.assign(record, { status: "BLOCKED", reasons: ["The code changed while it was being validated. Run validate-work again."] });
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      const latest = getJob(project, args, loadJob);
+      assertMutable(latest);
+      ensureQuality(latest).work_validation = record;
+      latest.evidence.items.push({ kind: "work-validation", value: record.status + (record.provider ? " by " + record.provider : " by measurement"), at: now() });
+      latest.evidence.items = latest.evidence.items.slice(-200);
+      try { writeJob(project, latest); break; }
+      catch (error) { if (!error.message.includes("Concurrent job update detected") || attempt === 3) throw error; }
+    }
+    return { task_id: job.task_id, ...record, files_changed: (early.changes?.files || []).map(change => change.file) };
+  } else if (command === "handoff") {
+    if (!job.proof?.baseline) throw new Error("This task has no starting snapshot, so a handoff cannot be verified.");
+    if (["--result", "--evidence"].some(name => args.some(value => value === name || value.startsWith(name + "=")))) throw new Error("handoff verifies the step itself; it does not accept a claimed result.");
+    const role = name => {
+      const value = String(arg(args, name) || "").trim();
+      if (!/^[a-zA-Z0-9._-]{2,100}$/.test(value)) throw new Error(name + " requires a role identifier.");
+      return value;
+    };
+    const from = role("--from");
+    const to = role("--to");
+    const builder = job.implementation?.last_author || job.current_agent;
+    if (from !== builder) throw new Error(`--from must be the agent that did the work: ${builder || "none recorded"}.`);
+    if (from === to) throw new Error("A handoff needs two different agents.");
+    const unfinished = String(arg(args, "--unfinished") || "").trim();
+    const step = String(arg(args, "--step") || "").trim();
+    if (step.length > 2000 || unfinished.length > 2000 || Boolean(step) === Boolean(unfinished)) throw new Error('handoff needs --step "<what was finished>" or --unfinished "<what is missing>" (max 2000 characters).');
+    const minutes = Number(arg(args, "--timeout-minutes") || 15);
+    if (!(minutes > 0 && minutes <= 60)) throw new Error("--timeout-minutes must be between 1 and 60.");
+    const baseline = job.step_baseline || job.proof.baseline;
+    const claimed = allArgs(args, "--file").map(file => file.replace(/\\/g, "/").replace(/^\.\//, ""));
+    const record = { from, to, step: step || null, at: now() };
+    let nextBaseline = null;
+    if (unfinished) {
+      // Honest, unfinished work may move on, but it travels with a clear label.
+      Object.assign(record, { status: "UNFINISHED", missing: unfinished, files: measureChanges(project, baseline).files.map(change => change.file) });
+    } else {
+      const digest = sourceDigest(project);
+      const early = proofReasons({ job, project, digest, checks: lastChecks(quality), scripts: packageScripts(project), baseline, since: `${from}'s step began` });
+      const changed = new Set((early.changes?.files || []).map(change => change.file));
+      const reasons = [...early.reasons, ...claimed.filter(file => !changed.has(file)).map(file => `${from} says it changed ${file}, but that file did not change in this step.`)];
+      const result = reasons.length ? { status: "FAIL", kind: "measured", provider: null, reasons, summary: "Rejected by measurement." }
+        : validateWork({ job, project, changes: early.changes, checks: early.passing, provider: arg(args, "--provider") || "auto", timeout: minutes * 60000, baseline, requirements: requirementsForStep(step, from) });
+      if (early.changes && (sourceDigest(project) !== digest || measureChanges(project, baseline).digest !== early.changes.digest)) {
+        Object.assign(result, { status: "BLOCKED", reasons: ["The code changed while the handoff was being verified. Run it again."] });
+      }
+      Object.assign(record, { status: result.status === "PASS" ? "VERIFIED" : "REJECTED", verdict: result.status, reasons: result.reasons, summary: result.summary,
+        kind: result.kind, provider: result.provider, run_id: result.run_id || null, files: [...changed] });
+      if (record.status === "VERIFIED") nextBaseline = captureBaseline(project);
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      const latest = getJob(project, args, loadJob);
+      assertMutable(latest);
+      latest.handoffs = [...(latest.handoffs || []), record].slice(-50);
+      latest.evidence.items.push({ kind: "handoff", value: `${from} -> ${to}: ${record.status}`, at: now() });
+      latest.evidence.items = latest.evidence.items.slice(-200);
+      if (record.status !== "REJECTED") {
+        latest.current_agent = to;
+        latest.metrics.handoffs += 1;
+        if (nextBaseline) latest.step_baseline = nextBaseline;
+        latest.next_action = unfinished ? `${from} did NOT finish. Still missing: ${unfinished}` : `Continue after the verified step: ${step}`;
+      } else latest.next_action = `${from} must fix the rejected step: ${record.reasons.join(" ")}`.slice(0, 2000);
+      try { writeJob(project, latest); break; }
+      catch (error) { if (!error.message.includes("Concurrent job update detected") || attempt === 3) throw error; }
+    }
+    return { task_id: job.task_id, ...record };
   } else if (command === "requirement-verify") {
     const id = String(arg(args, "--id") || "");
     const req = quality.requirements.find((r) => r.id === id);

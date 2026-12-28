@@ -41,6 +41,7 @@ jobs:
           node --check pack/rules/scope-guard.mjs
           node --check tests/work-progress-smoke.mjs
           node --check tests/quality-pipeline-smoke.mjs
+          node --check tests/proof-of-done-smoke.mjs
           node --check tests/scope-guard-smoke.mjs
           node --check tests/pre-pr-readiness-smoke.mjs
 
@@ -50,6 +51,7 @@ jobs:
           set -euo pipefail
           node tests/work-progress-smoke.mjs
           node tests/quality-pipeline-smoke.mjs
+          node tests/proof-of-done-smoke.mjs
           node tests/scope-guard-smoke.mjs
           node tests/pre-pr-readiness-smoke.mjs
 
