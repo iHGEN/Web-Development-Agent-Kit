@@ -9,7 +9,7 @@ import { captureReviewSnapshot, reviewContextDigest, validateReviewArtifact,
   readSpecificationFile as relativeSafeFile, specificationDigest as specDigest } from "./review-contract.mjs";
 import { resolveCheckCommand } from "./check-command.mjs";
 import { assertSpecKitArtifactsCurrent } from "./speckit-artifacts.mjs";
-import { captureBaseline, contractDigest, measureChanges, proofReasons, validationReasons } from "./proof-of-done.mjs";
+import { captureBaseline, contractDigest, executedScript, measureChanges, proofReasons, reportOpenItems, validationReasons } from "./proof-of-done.mjs";
 import { requirementsForStep, validateWork } from "./work-validator.mjs";
 
 // Runtime and deployment inputs, not just conventional JS/TS suffixes.
@@ -220,7 +220,8 @@ function packageScripts(project) {
 }
 function lastChecks(quality) {
   const map = new Map();
-  for (const record of quality.checks) map.set(record.script, record);
+  // A registered ID may reuse another script's name, so key on what actually ran.
+  for (const record of quality.checks) if (!record.superseded) map.set(record.script + "\0" + (executedScript(record) ?? ""), record);
   return [...map.values()];
 }
 
@@ -244,8 +245,15 @@ function scopeState(project, taskId, prBound = false) {
 }
 
 function checkDefinitionDigest(definition) { return hash(JSON.stringify(definition)); }
-function executedCheckCurrent(check, digest, scope, prBound) {
-  return check?.status === "PASS" && check.source_digest === digest
+function lastRequired(quality, definition) {
+  return lastChecks(quality).find(check => check.script === definition.id && check.definition_digest === checkDefinitionDigest(definition));
+}
+// Every file the task changed, not only recognized source extensions.
+function taskDigest(job, project) {
+  return job.proof?.required ? measureChanges(project, job.proof.baseline).digest : null;
+}
+function executedCheckCurrent(check, digest, scope, prBound, task = null) {
+  return check?.status === "PASS" && check.source_digest === digest && (task === null || check.task_digest === task)
     && (!prBound || (scope.status === "PASS" && check.change_digest === scope.change_digest));
 }
 
@@ -277,16 +285,16 @@ export function evaluateQuality(job, project) {
     review_artifact_current: null,
   };
   let digest;
+  let task = null;
   if (formal || contract || prBound || proof) {
-    try { digest = sourceDigest(project); }
+    try { digest = sourceDigest(project); task = taskDigest(job, project); }
     catch (error) { acceptanceReasons.push("Unable to fingerprint current source: " + error.message); }
   }
   for (const req of quality.requirements) {
     if (req.verification?.status !== "PASS") continue;
-    if (req.verification.source_digest !== digest || (prBound && req.verification.change_digest !== scope.change_digest)) acceptanceReasons.push(req.id + " evidence is stale after source or diff changes.");
+    if (req.verification.source_digest !== digest || (task !== null && req.verification.task_digest !== task) || (prBound && req.verification.change_digest !== scope.change_digest)) acceptanceReasons.push(req.id + " evidence is stale after source or diff changes.");
     if (req.verification.method === "check") {
-      const check = lastChecks(quality).find((c) => c.script === req.verification.check_script);
-      if (!executedCheckCurrent(check, digest, scope, prBound)) acceptanceReasons.push(req.id + " lacks a fresh passing executed check.");
+      if (!lastChecks(quality).some(c => c.script === req.verification.check_script && executedCheckCurrent(c, digest, scope, prBound, task))) acceptanceReasons.push(req.id + " lacks a fresh passing executed check.");
     } else if (req.verification.method !== "manual") {
       acceptanceReasons.push(req.id + " has no documented verification method.");
     }
@@ -299,8 +307,7 @@ export function evaluateQuality(job, project) {
   const scripts = packageScripts(project);
   if (prBound && !quality.required_checks.length) reasons.push("Declare the checks required for this PR with check-require.");
   for (const required of quality.required_checks) {
-    const check = lastChecks(quality).find(c => c.script === required.id);
-    if (!executedCheckCurrent(check, digest, scope, prBound) || check.definition_digest !== checkDefinitionDigest(required)) {
+    if (!executedCheckCurrent(lastRequired(quality, required), digest, scope, prBound, task)) {
       reasons.push("Required check has no current successful execution: " + required.id);
     }
   }
@@ -309,7 +316,8 @@ export function evaluateQuality(job, project) {
     const result = proofReasons({ job, project, digest, checks: lastChecks(quality), scripts });
     changes = result.changes;
     reasons.push(...result.reasons);
-    if (result.needsValidator) reasons.push(...validationReasons(job, changes, digest));
+    // An optional review may be absent, but a failure it reported stays open until a review passes.
+    if (result.needsValidator || (changes?.files.length && quality.work_validation?.open_failure)) reasons.push(...validationReasons(job, changes, digest));
   }
   if (formal || prBound) {
     const relevant = Object.keys(scripts).filter((s) => /^(test([:_-].*)?|build|lint|typecheck|type-check)$/.test(s));
@@ -320,13 +328,14 @@ export function evaluateQuality(job, project) {
     } else if (!quality.required_checks.length && !requiredScripts.length && relevant.length && !relevant.some((s) => checks.some((c) => c.script === s && c.status === "PASS" && c.source_digest === digest))) {
       reasons.push("At least one available npm build/lint/typecheck check must pass on current source.");
     }
-    if (checks.some((c) => !executedCheckCurrent(c, digest, scope, prBound))) {
+    if (checks.some((c) => !executedCheckCurrent(c, digest, scope, prBound, task))) {
       reasons.push("One or more recorded checks failed or became stale.");
     }
   }
   if (formal || prBound) {
     const review = quality.code_review;
-    if (review.status !== "PASS" || !review.source || !review.evidence?.length || review.source_digest !== digest) {
+    if (review.status !== "PASS" || !review.source || !review.evidence?.length || review.source_digest !== digest
+      || (task !== null && !prBound && review.task_digest !== task)) {
       reasons.push("Independent code review must pass on current source.");
     } else if (prBound && (scope.status !== "PASS" || !scope.change_digest || review.change_digest !== scope.change_digest)) {
       reasons.push("Pre-PR review is missing or stale against the complete current Git diff.");
@@ -581,6 +590,8 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       definition = { id, command: executable, args: argv };
     }
     const index = quality.required_checks.findIndex(c => c.id === id);
+    // Results of an earlier definition under this ID say nothing about the new one.
+    for (const check of quality.checks) if (check.script === id && check.definition_digest && check.definition_digest !== checkDefinitionDigest(definition)) check.superseded = true;
     if (index >= 0) quality.required_checks[index] = definition;
     else quality.required_checks.push(definition);
     quality.code_review = { ...quality.code_review, status: "PENDING" };
@@ -602,6 +613,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     // Capture source both before and after the script: a passing exit against moving code is not fresh evidence.
     const fingerprintBefore = sourceDigest(project);
     const scopeBefore = job.pr_bound ? scopeState(project, job.task_id, true) : null;
+    const taskBefore = job.proof?.required ? measureChanges(project, job.proof.baseline) : null;
     if (job.pr_bound && scopeBefore.status !== "PASS") throw new Error("Run the scope guard successfully before recording PR check evidence.");
     const started = Date.now();
     const commandName = npmScript ? (process.platform === "win32" ? "npm.cmd" : "npm") : definition.command;
@@ -621,14 +633,22 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     }
     const fingerprint = sourceDigest(project);
     const scopeAfter = job.pr_bound ? scopeState(project, job.task_id, true) : null;
-    const status = fingerprintBefore !== fingerprint || (job.pr_bound && (scopeAfter.status !== "PASS" || scopeAfter.change_digest !== scopeBefore.change_digest)) ? "STALE"
+    const taskAfter = taskBefore ? measureChanges(project, job.proof.baseline) : null;
+    let moved = [];
+    if (taskBefore && taskAfter.digest !== taskBefore.digest) {
+      const before = new Map(taskBefore.files.map(change => [change.file, change.hash]));
+      const after = new Map(taskAfter.files.map(change => [change.file, change.hash]));
+      moved = [...new Set([...before.keys(), ...after.keys()])].filter(file => before.get(file) !== after.get(file));
+    }
+    const status = fingerprintBefore !== fingerprint || moved.length || (job.pr_bound && (scopeAfter.status !== "PASS" || scopeAfter.change_digest !== scopeBefore.change_digest)) ? "STALE"
       : !child.error && child.status === 0 ? "PASS" : "FAIL";
     const record = {
       script, status, exit_code: child.status ?? null,
       elapsed_ms: Date.now() - started, source_digest: fingerprint, at: now(),
       change_digest: scopeAfter?.change_digest || null, definition_digest: definitionDigest,
       command: commandName, args: commandArgs,
-      error: child.error?.message || null,
+      task_digest: taskAfter?.digest || null,
+      error: child.error?.message || (moved.length ? `Files changed while the check ran: ${moved.slice(0, 5).join(", ")}. Add generated files to .gitignore, or run it again when editing has stopped.` : null),
     };
     // Do not write the job object loaded before running a potentially long subprocess.
     // A different process may have updated its state while npm ran. Re-read, merge only
@@ -641,7 +661,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
         throw new Error("Task changed phase while npm ran; refusing to attach a stale check.");
       }
       const latestQuality = ensureQuality(latest);
-      const currentDefinition = latestQuality.required_checks.find(c => c.id === script);
+      const currentDefinition = latestQuality.required_checks.find(c => c.id === script && (definition || c.script === npmScript));
       if ((currentDefinition ? checkDefinitionDigest(currentDefinition) : null) !== definitionDigest) throw new Error("Required check definition changed during execution; rerun the current check.");
       latestQuality.checks.push(record);
       latestQuality.checks = latestQuality.checks.slice(-50);
@@ -674,12 +694,16 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       ? { status: "FAIL", kind: "measured", provider: null, reasons: early.reasons, requirements: [], unfinished: [], summary: "Rejected by measurement.", at: now() }
       : validateWork({ job, project, changes: early.changes, checks: early.passing, provider: arg(args, "--provider") || "auto", timeout: minutes * 60000 });
     const record = { ...result, source_digest: digest, change_digest: early.changes?.digest || null, contract_digest: contract };
+    const reported = result.answered && result.status !== "PASS" ? { run_id: result.run_id, at: result.at, reasons: result.reasons } : null;
     if (sourceDigest(project) !== digest || (early.changes && measureChanges(project, job.proof.baseline).digest !== early.changes.digest)) {
       Object.assign(record, { status: "BLOCKED", reasons: ["The code changed while it was being validated. Run validate-work again."] });
     }
     for (let attempt = 0; ; attempt += 1) {
       const latest = getJob(project, args, loadJob);
       assertMutable(latest);
+      if (latest.created_at !== job.created_at) throw new Error("The task was recreated while its work was being validated; the result was discarded.");
+      // Outages and measured rejections must not erase a failure that a reviewer reported.
+      record.open_failure = reported || (record.status === "PASS" ? null : ensureQuality(latest).work_validation?.open_failure || null);
       ensureQuality(latest).work_validation = record;
       latest.evidence.items.push({ kind: "work-validation", value: record.status + (record.provider ? " by " + record.provider : " by measurement"), at: now() });
       latest.evidence.items = latest.evidence.items.slice(-200);
@@ -707,8 +731,26 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     if (!(minutes > 0 && minutes <= 60)) throw new Error("--timeout-minutes must be between 1 and 60.");
     const baseline = job.step_baseline || job.proof.baseline;
     const claimed = allArgs(args, "--file").map(file => file.replace(/\\/g, "/").replace(/^\.\//, ""));
-    const record = { from, to, step: step || null, at: now() };
+    const record = { id: crypto.randomUUID(), from, to, step: step || null, at: now() };
     let nextBaseline = null;
+    // The result belongs to this owner, this step and this position in the task's history.
+    const lease = value => JSON.stringify([value.created_at, value.implementation?.last_author || value.current_agent, value.current_agent,
+      (value.handoffs || []).at(-1)?.id || null, (value.handoffs || []).at(-1)?.status || null, value.step_baseline || null]);
+    const owned = lease(job);
+    const stepGate = latest => {
+      const latestQuality = ensureQuality(latest);
+      const digest = sourceDigest(project);
+      const scope = scopeState(project, latest.task_id, latest.pr_bound === true);
+      const task = taskDigest(latest, project);
+      const reasons = [];
+      if (!["PASS", "NOT_REQUIRED"].includes(scope.status)) reasons.push(`Scope guard ${scope.status}: ${scope.reason || "inspect the current change."}`);
+      for (const required of latestQuality.required_checks) {
+        if (!executedCheckCurrent(lastRequired(latestQuality, required), digest, scope, latest.pr_bound === true, task)) {
+          reasons.push(`Required check '${required.id}' has not passed on the current code. Run: check-run --task-id ${latest.task_id} --check ${required.id}`);
+        }
+      }
+      return reasons;
+    };
     if (unfinished) {
       // Honest, unfinished work may move on, but it travels with a clear label.
       Object.assign(record, { status: "UNFINISHED", missing: unfinished, files: measureChanges(project, baseline).files.map(change => change.file) });
@@ -716,7 +758,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       const digest = sourceDigest(project);
       const early = proofReasons({ job, project, digest, checks: lastChecks(quality), scripts: packageScripts(project), baseline, since: `${from}'s step began` });
       const changed = new Set((early.changes?.files || []).map(change => change.file));
-      const reasons = [...early.reasons, ...claimed.filter(file => !changed.has(file)).map(file => `${from} says it changed ${file}, but that file did not change in this step.`)];
+      const reasons = [...early.reasons, ...(early.changes?.files.length ? stepGate(job) : []), ...claimed.filter(file => !changed.has(file)).map(file => `${from} says it changed ${file}, but that file did not change in this step.`)];
       const result = reasons.length ? { status: "FAIL", kind: "measured", provider: null, reasons, summary: "Rejected by measurement." }
         : validateWork({ job, project, changes: early.changes, checks: early.passing, provider: arg(args, "--provider") || "auto", timeout: minutes * 60000, baseline, requirements: requirementsForStep(step, from) });
       if (early.changes && (sourceDigest(project) !== digest || measureChanges(project, baseline).digest !== early.changes.digest)) {
@@ -729,7 +771,14 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     for (let attempt = 0; ; attempt += 1) {
       const latest = getJob(project, args, loadJob);
       assertMutable(latest);
+      if (lease(latest) !== owned) throw new Error(`The task moved on while ${from}'s handoff was being verified, so this result was discarded. Current owner: ${latest.current_agent}.`);
+      if (record.status === "VERIFIED") {
+        const late = stepGate(latest);
+        if (late.length) { Object.assign(record, { status: "REJECTED", verdict: "FAIL", reasons: late }); nextBaseline = null; }
+      }
       latest.handoffs = [...(latest.handoffs || []), record].slice(-50);
+      // A finished review cannot cover work that has just been passed on.
+      if (record.status !== "REJECTED") { invalidateReview(latest); reportOpenItems(latest); }
       latest.evidence.items.push({ kind: "handoff", value: `${from} -> ${to}: ${record.status}`, at: now() });
       latest.evidence.items = latest.evidence.items.slice(-200);
       if (record.status !== "REJECTED") {
@@ -757,10 +806,10 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     const fingerprint = sourceDigest(project);
     const scope = job.pr_bound ? scopeState(project, job.task_id, true) : { status: "NOT_REQUIRED" };
     if (result === "PASS" && job.pr_bound && scope.status !== "PASS") throw new Error("Requirement evidence needs a passing scope check.");
-    if (result === "PASS" && checkScript && !lastChecks(quality).some((c) => c.script === checkScript && executedCheckCurrent(c, fingerprint, scope, job.pr_bound))) {
+    if (result === "PASS" && checkScript && !lastChecks(quality).some((c) => c.script === checkScript && executedCheckCurrent(c, fingerprint, scope, job.pr_bound, taskDigest(job, project)))) {
       throw new Error("Requirement verification must reference a fresh successful executed check.");
     }
-    req.verification = { status: result, method: checkScript ? "check" : "manual", check_script: checkScript || null, evidence, source_digest: fingerprint, change_digest: scope.change_digest || null, at: now() };
+    req.verification = { status: result, method: checkScript ? "check" : "manual", check_script: checkScript || null, evidence, source_digest: fingerprint, task_digest: taskDigest(job, project), change_digest: scope.change_digest || null, at: now() };
   } else if (command === "quality-review") {
     const runId = arg(args, "--run-id");
     const reportPath = arg(args, "--report");
@@ -817,7 +866,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
         }
         quality.code_review = {
           ...quality.code_review, status: result, source: reviewer, evidence,
-          source_digest: sourceDigest(project), change_digest: scope.status === "PASS" ? scope.change_digest : null, at: now(),
+          source_digest: sourceDigest(project), task_digest: taskDigest(job, project), change_digest: scope.status === "PASS" ? scope.change_digest : null, at: now(),
         };
       }
     }

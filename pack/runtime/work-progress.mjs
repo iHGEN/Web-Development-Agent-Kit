@@ -5,7 +5,7 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { createQuality, ensureQuality, assertSpecificationReady, evaluateQuality, invalidateReview, QUALITY_COMMANDS, runQualityCommand } from "./quality-pipeline.mjs";
-import { assertHandoff, captureBaseline, measureChanges } from "./proof-of-done.mjs";
+import { assertHandoff, captureBaseline, measureChanges, reportOpenItems, trackOwner } from "./proof-of-done.mjs";
 import { runSpecKitImport, assertSpecKitArtifactsCurrent } from "./speckit-handoff.mjs";
 
 const CLASSIFICATIONS = new Set(["SMALL", "MEDIUM", "LARGE"]);
@@ -370,6 +370,9 @@ function writeJob(project, job) {
       }
     }
     recalculate(job);
+    // Lets the Stop hook match a task to the Claude session that works on it.
+    const session = process.env.CLAUDE_CODE_SESSION_ID;
+    if (session && !job.sessions?.includes(session)) job.sessions = [...(job.sessions || []), session].slice(-20);
     job.revision = revision + 1;
     atomicWriteJson(paths.job, job);
     loadedRevisions.set(job, job.revision);
@@ -470,6 +473,9 @@ function recordImplementationAuthor(job, agent) {
   job.implementation.authors = [...new Set([...authors, job.implementation.last_author, agent].filter(Boolean))];
   job.implementation.last_author = agent;
 }
+function assertMayImplement(job) {
+  if (job.proof?.reason === "review-only") throw new Error("This is a review-only task and must stay read-only. Start a new task to change code.");
+}
 function update(project, args) {
   const taskId = safeTaskId(getArg(args, "--task-id"));
   const { job } = loadJob(project, taskId);
@@ -481,7 +487,7 @@ function update(project, args) {
   const requestedStatus = getArg(args, "--status");
   // A local task can become PR-bound later, but cannot downgrade a PR-bound
   // task to bypass its scope/review completion gate.
-  if (hasArg(args, "--pr-bound")) job.pr_bound = true;
+  if (hasArg(args, "--pr-bound")) { job.pr_bound = true; reportOpenItems(job); }
   if (reopening) {
     if (!requestedStatus) throw new Error("--reopen requires an explicit non-DONE --status.");
     const reopenStatus = String(requestedStatus).toUpperCase();
@@ -531,6 +537,7 @@ function update(project, args) {
   if (requestedStatus) {
     const normalized = String(requestedStatus).toUpperCase();
     if (!JOB_STATUSES.has(normalized)) throw new Error(`Unsupported status: ${normalized}`);
+    if (["IMPLEMENTING", "FIXING"].includes(normalized)) assertMayImplement(job);
     if (normalized === "PLANNING" && !job.governance.plan_required) throw new Error("SMALL/non-plan job cannot enter PLANNING; route to implementation instead.");
     if (IMPLEMENTATION_OR_LATER.has(normalized) && job.governance.plan_required) assertPlanReady(job);
     if (normalized === "DONE" && job.final_validation.status !== "PASS") throw new Error("DONE requires final validation PASS.");
@@ -540,11 +547,15 @@ function update(project, args) {
 
   const agent = getArg(args, "--agent");
   if (agent) {
+    trackOwner(job, project, agent);
     job.current_agent = agent;
-    if (["IMPLEMENTING", "FIXING"].includes(job.status)) {
-      assertHandoff(job, agent);
-      recordImplementationAuthor(job, agent);
-    }
+  }
+  // The agent and the phase may be recorded in separate updates, so check whoever
+  // is implementing now. Jobs without a snapshot keep their earlier rule.
+  const implementer = agent || (job.proof?.required ? job.current_agent : null);
+  if (implementer && ["IMPLEMENTING", "FIXING"].includes(job.status)) {
+    assertHandoff(job, implementer);
+    recordImplementationAuthor(job, implementer);
   }
   const next = getArg(args, "--next");
   if (next) job.next_action = next;
@@ -621,6 +632,7 @@ function cycle(project, args) {
   if (!CYCLE_KINDS.has(kind)) throw new Error(`--kind must be one of: ${[...CYCLE_KINDS].join(", ")}`);
   const { job } = loadJob(project, taskId);
   if (job.status === "DONE") throw new Error("DONE jobs are immutable. Reopen the job before recording more cycles.");
+  if (kind === "implementation") assertMayImplement(job);
   if (kind === "implementation" && job.governance.plan_required) assertPlanReady(job);
 
   // All new tracking is opt-in: legacy cycles work unchanged. Validate before mutating job state.
@@ -691,7 +703,12 @@ function cycle(project, args) {
       reason: "Two consecutive post-discovery cycles produced planning/routing/prose without implementation, test, review, validation, or concrete evidence.",
       forced_next_phase: "IMPLEMENTING",
     };
-    if (planReady(job)) {
+    if (job.proof?.reason === "review-only") {
+      job.status = "REVIEWING";
+      job.current_phase = "REVIEWING";
+      job.anti_slop.forced_next_phase = "REVIEWING";
+      job.next_action = "Stop meta-work. Inspect the code under review and report concrete findings now.";
+    } else if (planReady(job)) {
       job.status = "IMPLEMENTING";
       job.current_phase = "IMPLEMENTING";
       job.next_action = "Stop meta-work. Make the next evidence-supported repository change now, then run its local check.";

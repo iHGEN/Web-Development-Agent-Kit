@@ -12,19 +12,33 @@ const OPEN = new Set(["QUEUED", "DISCOVERING", "PLANNING", "IMPLEMENTING", "TEST
 const CLAIM = /\b(done|finished|completed?|implemented|fixed|all set|ready to (use|merge|review))\b|تم(ت)?\s|انتهيت|اكتمل|أنجزت|جاهز/i;
 const HONEST = /\b(not|isn['’]t|aren['’]t|hasn['’]t|haven['’]t|never)\s+(\w+\s+){0,2}(done|finished|completed?|implemented|fixed|ready)\b|\b(unfinished|incomplete|not yet|still (need|have|missing))\b|لم (يكتمل|أنته|ينته)|غير مكتمل/i;
 
+// Very short IDs such as "A" are ordinary words, so they are not treated as names.
+function mentions(message, id) {
+  const escaped = String(id).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return String(id).length > 2 && new RegExp(`(^|[^\\w-])${escaped}($|[^\\w-])`, "i").test(message);
+}
+
 export function stopDecision(project, input) {
   if (input.stop_hook_active) return null;
   const message = String(input.last_assistant_message || "");
   if (!CLAIM.test(message) || HONEST.test(message)) return null;
   const jobs = path.join(project, ".agent-core", "state", "jobs");
   if (!fs.existsSync(jobs)) return null;
-  const latest = fs.readdirSync(jobs).filter(name => name.endsWith(".json"))
-    .map(name => JSON.parse(fs.readFileSync(path.join(jobs, name), "utf8")))
-    .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")))[0];
-  if (!latest || !OPEN.has(latest.status) || !(latest.proof?.required || latest.pr_bound)) return null;
-  const verdict = evaluateQuality(latest, project);
+  const all = fs.readdirSync(jobs).filter(name => name.endsWith(".json")).map(name => JSON.parse(fs.readFileSync(path.join(jobs, name), "utf8")));
+  // This session's own tasks first. Otherwise only tasks that no session is known to own.
+  const mine = all.filter(job => input.session_id && job.sessions?.includes(input.session_id));
+  let pool = mine.length ? mine : all.filter(job => !job.sessions?.length);
+  const named = pool.filter(job => mentions(message, job.task_id));
+  if (named.length) pool = named;
+  const open = pool.filter(job => OPEN.has(job.status) && (job.proof?.required || job.pr_bound));
+  if (!open.length) return null;
+  // Never point at a task that may belong to someone else's work.
+  if (open.length > 1) return { decision: "block", reason: "Web Kit: you said the work is finished, but several tracked tasks are still open here and it is unclear which one you mean.\n"
+    + "If this was a tracked task, run work-progress.mjs report --task-id <your task> and finish what it lists. If it was not, say so and stop." };
+  const task = open[0];
+  const verdict = evaluateQuality(task, project);
   const missing = verdict.ok ? ["Everything is proven, but the task is not closed. Record final validation and mark it DONE."] : verdict.reasons;
-  return { decision: "block", reason: `Web Kit: you said the work is finished, but task ${latest.task_id} is not proven yet:\n- ${missing.join("\n- ")}\n`
+  return { decision: "block", reason: `Web Kit: you said the work is finished, but task ${task.task_id} is not proven yet:\n- ${missing.join("\n- ")}\n`
     + "Finish these now. If you cannot, tell the user plainly what is not finished and why." };
 }
 

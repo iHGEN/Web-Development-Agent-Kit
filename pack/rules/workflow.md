@@ -429,11 +429,11 @@ This applies to all PR-bound task sizes and does not authorize a PR, push, or me
 
 - a project file really changed since `start` (typed file and test counts are ignored);
 - no executed check last failed, and the project's tests passed on the current code when it has tests;
-- a passing `validate-work` session for `MEDIUM`, `LARGE` and high-risk tasks, for any task passed between agents, for any requirement verified with `--manual`, and when no executed check exists.
+- a passing `validate-work` session for `MEDIUM`, `LARGE` and high-risk tasks, for any task passed between agents or edited by an agent other than its recorded implementer, for any requirement verified with `--manual`, and when no executed check exists.
 
-**Handoffs between agents.** When a different agent continues the implementation, including on PR-bound tasks, the previous agent's step is verified first with `work-progress.mjs handoff`. A claim without a matching change is rejected and stays with the agent that made it. Hand over incomplete work with `--unfinished "<what is missing>"`; never describe it as done.
+**Handoffs between agents.** When a different agent continues the implementation, including on PR-bound tasks, the previous agent's step is verified first with `work-progress.mjs handoff`. The scope guard and every required check must pass on the current code. A claim without a matching change is rejected and stays with the agent that made it. Hand over incomplete work with `--unfinished "<what is missing>"`; never describe it as done. The final reviewer must answer each item handed over that way.
 
-Pass the user's own words to `start --request "<original request>"` so the validator judges what was asked. A `FAIL` lists what is missing: fix it, rerun the checks, then validate again. If it cannot be fixed, tell the user what is unfinished. `--review-only` is for tasks that change nothing and is reported as `NOT_APPLICABLE`.
+Pass the user's own words to `start --request "<original request>"` so the validator judges what was asked. A `FAIL` lists what is missing: fix it, rerun the checks, then validate again. A reported failure stays open until a later validation passes, even where validation was optional. If it cannot be fixed, tell the user what is unfinished. `--review-only` tasks cannot enter an implementation phase and are reported as `NOT_APPLICABLE`. A check counts only for the exact files it ran on, so generated files belong in `.gitignore`.
 
 The standalone changes-review command does not register an implementation or review-delivery task. An implementation job may be `DONE` only when:
 

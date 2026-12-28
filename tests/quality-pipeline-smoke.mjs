@@ -231,7 +231,7 @@ assert(Number.isInteger(audit.policy_conformance_percent), "Efficiency conforman
 
 // A slow npm check must not discard the progress/next-action written while it was running.
 fs.writeFileSync(path.join(project, "slow-check.mjs"),
-  'import fs from "node:fs";\nfs.writeFileSync("slow-started.txt", "ready");\nawait new Promise(resolve => setTimeout(resolve, 1700));\n');
+  'import fs from "node:fs";\nfs.mkdirSync("coverage", { recursive: true });\nfs.writeFileSync("coverage/slow-started.txt", "ready");\nawait new Promise(resolve => setTimeout(resolve, 1700));\n');
 const racePkg = JSON.parse(fs.readFileSync(pkg, "utf8"));
 racePkg.scripts.slow = "node slow-check.mjs";
 fs.writeFileSync(pkg, JSON.stringify(racePkg, null, 2));
@@ -243,10 +243,10 @@ let runnerStdout = "";
 let runnerStderr = "";
 runner.stdout.on("data", chunk => { runnerStdout += chunk.toString(); });
 runner.stderr.on("data", chunk => { runnerStderr += chunk.toString(); });
-for (let tries = 0; tries < 160 && !fs.existsSync(path.join(project, "slow-started.txt")); tries += 1) {
+for (let tries = 0; tries < 160 && !fs.existsSync(path.join(project, "coverage/slow-started.txt")); tries += 1) {
   await new Promise(resolve => setTimeout(resolve, 50));
 }
-assert(fs.existsSync(path.join(project, "slow-started.txt")), "Timed out waiting for background npm check");
+assert(fs.existsSync(path.join(project, "coverage/slow-started.txt")), "Timed out waiting for background npm check");
 run("cycle", "--task-id", "RACE", "--kind", "implementation", "--evidence", "Separate process advanced implementation", "--elapsed-ms", "275");
 run("update", "--task-id", "RACE", "--status", "IMPLEMENTING", "--next", "Preserve newer task action",
   "--implementation-total", "2", "--implementation-completed", "1", "--evidence", "Concurrent state updated");

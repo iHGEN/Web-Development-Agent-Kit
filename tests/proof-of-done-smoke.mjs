@@ -4,13 +4,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "web-kit-proof-"));
 const env = { ...process.env, HOME: root, USERPROFILE: root };
-delete env.CLAUDECODE; delete env.CLAUDE_PROJECT_DIR;
+delete env.CLAUDECODE; delete env.CLAUDE_PROJECT_DIR; delete env.CLAUDE_CODE_SESSION_ID;
 const exec = (command, args, options = {}) => spawnSync(command, args, { encoding: "utf8", windowsHide: true, env, ...options });
 const write = (dir, file, content) => { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), content); };
 
@@ -18,6 +18,11 @@ const write = (dir, file, content) => { fs.mkdirSync(path.dirname(path.join(dir,
 const fake = path.join(root, "validator.mjs");
 fs.writeFileSync(fake, `import fs from "node:fs";
 fs.writeFileSync(process.env.FAKE_SEEN, JSON.stringify({ args: process.argv.slice(2), input: fs.readFileSync(0, "utf8") }));
+// Like the real Codex CLI, refuse a folder outside Git unless told otherwise.
+if (process.argv.includes("exec") && !fs.existsSync(".git") && !process.argv.includes("--skip-git-repo-check")) {
+  console.error("Not inside a trusted directory and --skip-git-repo-check was not specified."); process.exit(1);
+}
+if (process.env.FAKE_WAIT) { fs.writeFileSync(process.env.FAKE_WAIT + ".started", ""); while (!fs.existsSync(process.env.FAKE_WAIT)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); }
 if (process.env.FAKE_TOUCH) fs.appendFileSync(process.env.FAKE_TOUCH, "\\n// touched\\n");
 const answer = fs.readFileSync(process.env.FAKE_ANSWER, "utf8");
 if (answer === "crash") { console.error("not signed in"); process.exit(1); }
@@ -195,6 +200,8 @@ try {
   // 9. The Stop hook sends an unproven "finished" back once.
   const hook = path.join(p.dir, ".agent-core/bin/stop-gate.mjs");
   const stop = (message, extra = {}) => { const r = exec(process.execPath, [hook], { cwd: p.dir, input: JSON.stringify({ cwd: p.dir, last_assistant_message: message, ...extra }) }); assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
+  // Every earlier task in this project is closed out so that only one stays open.
+  for (const name of fs.readdirSync(path.join(p.dir, ".agent-core/state/jobs"))) if (p.job(name.slice(0, -5)).status !== "DONE") p.ok("update", "--task-id", name.slice(0, -5), "--status", "CANCELLED");
   assert.equal(stop("All done!"), null, "a closed task must not be blocked");
   start(p, "HOOK");
   assert.match(stop("The login page is finished.").reason, /HOOK is not proven yet[\s\S]*No project file has changed/);
@@ -212,5 +219,180 @@ try {
   fs.writeFileSync(settings, "{ broken");
   assert.notEqual(exec(process.execPath, [hook, "--install"], { cwd: p.dir }).status, 0);
   assert.equal(fs.readFileSync(settings, "utf8"), "{ broken");
+
+  // Regressions from the PR 35 review. Each case is independent, so one run reports them all.
+  const broken = [];
+  const finding = async (id, run) => { try { await run(); } catch (error) { broken.push(id + ": " + String(error.message).split("\n")[0].slice(0, 220)); } };
+  const begin = (q, id, agent = "backend", ...rest) => { start(q, id, "SMALL", ...rest); q.ok("update", "--task-id", id, "--status", "IMPLEMENTING", "--agent", agent); };
+  const check = (q, id, script = "test") => q.ok("check-run", "--task-id", id, "--script", script);
+  const commit = dir => { exec("git", ["add", "-A"], { cwd: dir }); exec("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "work"], { cwd: dir }); };
+  const step = [{ file: "src/api.js", quote: "export function api()" }];
+  const api = "export function api() { return 1; }\n";
+
+  await finding("F001 stale test after an edit", () => {
+    const q = newProject("f001", { test: "node check.cjs" });
+    write(q.dir, "check.cjs", "require('fs').readFileSync('app.mts','utf8').includes('v3') && process.exit(1);\n");
+    write(q.dir, "app.mts", "export const v = 'v1';\n"); commit(q.dir);
+    start(q, "T"); q.ok("requirement-add", "--task-id", "T", "--id", "REQ-001", "--description", "v2", "--acceptance", "v2");
+    write(q.dir, "app.mts", "export const v = 'v2';\n");
+    assert.equal(check(q, "T").status, "PASS");
+    q.ok("requirement-verify", "--task-id", "T", "--id", "REQ-001", "--result", "PASS", "--check-script", "test", "--evidence", "ok");
+    write(q.dir, "app.mts", "export const v = 'v3';\n");
+    const refused = q.fail(...done("T"));
+    assert.match(refused, /Tests have not passed on the current code/); assert.match(refused, /REQ-001 evidence is stale/);
+    assert.equal(check(q, "T").status, "FAIL"); q.fail(...done("T"));
+    write(q.dir, "app.mts", "export const v = 'v4';\n"); check(q, "T");
+    q.ok("requirement-verify", "--task-id", "T", "--id", "REQ-001", "--result", "PASS", "--check-script", "test", "--evidence", "ok"); q.ok(...done("T"));
+    // A test that rewrites unignored files cannot certify them, and says which.
+    start(q, "GEN"); write(q.dir, "check.cjs", "require('fs').writeFileSync('report.log', String(Date.now()) + Math.random());\n");
+    const generated = check(q, "GEN"); assert.equal(generated.status, "STALE"); assert.match(generated.error, /report\.log/);
+  });
+  await finding("F002 agent and phase changed separately", () => {
+    const q = newProject("f002", { test: "node -e 0" });
+    begin(q, "T"); write(q.dir, "src/api.js", api);
+    q.ok("update", "--task-id", "T", "--status", "TESTING", "--agent", "frontend");
+    assert.match(q.fail("update", "--task-id", "T", "--status", "FIXING"), /frontend cannot take over from backend/);
+    q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--unfinished", "page");
+    q.ok("update", "--task-id", "T", "--status", "FIXING");
+    assert.deepEqual(q.job("T").implementation.authors, ["backend", "frontend"]);
+    write(q.dir, "src/page.js", "export const page = 1;\n"); check(q, "T");
+    assert.match(q.fail(...done("T")), /independent validator has not checked/);
+  });
+  await finding("F002 edits by another agent outside an implementation phase", () => {
+    for (const back of [false, true]) {
+      const q = newProject("f002-" + back, { test: "node -e 0" });
+      begin(q, "T"); write(q.dir, "src/api.js", api);
+      q.ok("update", "--task-id", "T", "--status", "TESTING", "--agent", "tester");
+      write(q.dir, "src/page.js", "export const page = 1;\n");
+      if (back) q.ok("update", "--task-id", "T", "--status", "FIXING", "--agent", "backend");
+      check(q, "T"); assert.match(q.fail(...done("T")), /independent validator has not checked/);
+    }
+    const honest = newProject("f002-honest", { test: "node -e 0" }); // Testing without editing stays quick.
+    begin(honest, "T"); write(honest.dir, "src/api.js", api);
+    honest.ok("update", "--task-id", "T", "--status", "TESTING", "--agent", "tester");
+    check(honest, "T"); honest.ok(...done("T"));
+  });
+  await finding("F003 check ID mistaken for a script", () => {
+    const q = newProject("f003", { test: "exit 1" });
+    write(q.dir, "package.json", JSON.stringify({ name: "f003", scripts: { test: "node test.cjs", lint: "node -e 0" } }));
+    write(q.dir, "test.cjs", "process.exit(1);\n"); commit(q.dir);
+    start(q, "FAKE"); q.ok("check-require", "--task-id", "FAKE", "--id", "test", "--script", "lint");
+    write(q.dir, "src/api.js", api);
+    assert.equal(q.ok("check-run", "--task-id", "FAKE", "--check", "test").status, "PASS");
+    assert.match(q.fail(...done("FAKE")), /Tests have not passed/);
+    write(q.dir, "test.cjs", "process.exit(0);\n");
+    // Both can be current at once: the alias does not overwrite the real test.
+    q.ok("check-run", "--task-id", "FAKE", "--check", "test"); check(q, "FAKE"); q.ok(...done("FAKE"));
+    start(q, "ALIAS"); q.ok("check-require", "--task-id", "ALIAS", "--id", "smoke", "--script", "test");
+    write(q.dir, "src/api.js", api + "// 2\n");
+    q.ok("check-run", "--task-id", "ALIAS", "--check", "smoke"); q.ok(...done("ALIAS"));
+  });
+  await finding("F004 reported failure ignored", () => {
+    const q = newProject("f004", { test: "node -e 0" });
+    start(q, "T"); write(q.dir, "src/api.js", api); check(q, "T");
+    answer({ requirements: [{ id: "REQUEST", status: "FAIL", reason: "route is missing", evidence: [] }], unfinished: [], summary: "no" });
+    q.fail("validate-work", "--task-id", "T");
+    assert.match(q.fail(...done("T")), /answered FAIL.*route is missing/);
+    answer("crash"); q.fail("validate-work", "--task-id", "T"); // An outage must not erase the failure.
+    q.fail(...done("T"));
+    write(q.dir, "src/api.js", api + "// route\n"); check(q, "T"); q.fail(...done("T"));
+    answer(pass(step)); q.ok("validate-work", "--task-id", "T"); q.ok(...done("T"));
+    start(q, "OUTAGE"); write(q.dir, "src/api.js", api + "// again\n"); check(q, "OUTAGE");
+    answer("crash"); q.fail("validate-work", "--task-id", "OUTAGE"); q.ok(...done("OUTAGE")); // Optional and never answered.
+  });
+  await finding("F005 old approval covers a new handoff", () => {
+    const q = newProject("f005", { test: "node -e 0" });
+    begin(q, "T"); write(q.dir, "src/api.js", api); check(q, "T"); answer(pass(step)); q.ok("validate-work", "--task-id", "T");
+    q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--unfinished", "page missing");
+    q.ok("update", "--task-id", "T", "--status", "IMPLEMENTING", "--agent", "frontend");
+    assert.match(q.fail(...done("T")), /changed after validation/);
+    answer(pass(step)); // Silent about the open item.
+    assert.match(q.fail("validate-work", "--task-id", "T"), /HANDOFF-1: the validator gave no answer/);
+    assert(JSON.parse(fs.readFileSync(env.FAKE_SEEN, "utf8")).input.includes("page missing"));
+    const both = pass(step); both.requirements.push({ ...pass(step, "HANDOFF-1").requirements[0] });
+    answer(both); q.ok("validate-work", "--task-id", "T"); q.ok(...done("T"));
+  });
+  await finding("F006 handoff ignores scope and required checks", () => {
+    const q = newProject("f006", { test: "node -e 0" });
+    exec("git", ["checkout", "-qb", "feat/x"], { cwd: q.dir });
+    q.ok("start", "--task-id", "T", "--classification", "SMALL", "--title", "API", "--pr-bound");
+    q.ok("check-require", "--task-id", "T", "--id", "syntax", "--command", process.execPath, "--arg", "-e", "--arg", "0");
+    const guard = (...args) => exec(process.execPath, [path.join(q.dir, ".agent-core/rules/scope-guard.mjs"), ...args, "--task-id", "T"], { cwd: q.dir });
+    const opened = guard("start", "--base", "main", "--intent", "api", "--allow", "src/api.js"); assert.equal(opened.status, 0, opened.stderr);
+    q.ok("update", "--task-id", "T", "--status", "IMPLEMENTING", "--agent", "backend");
+    write(q.dir, "src/api.js", api); check(q, "T");
+    const send = ["handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--step", "API"];
+    answer(pass(step, "STEP"));
+    assert.match(q.fail(...send), /Required check 'syntax'/);
+    assert(!fs.existsSync(env.FAKE_SEEN));
+    q.ok("check-run", "--task-id", "T", "--check", "syntax");
+    write(q.dir, "outside.js", "export {};\n");
+    assert.match(q.fail(...send), /[Ss]cope/);
+    fs.rmSync(path.join(q.dir, "outside.js"));
+    assert.equal(q.ok(...send).status, "VERIFIED");
+    // Open work must also reach the PR reviewer, who has to answer it.
+    q.ok("update", "--task-id", "T", "--status", "IMPLEMENTING", "--agent", "frontend");
+    q.ok("handoff", "--task-id", "T", "--from", "frontend", "--to", "backend", "--unfinished", "page missing");
+    assert(q.job("T").quality.known_findings.some(item => item.kind === "external-observation" && /page missing/.test(item.evidence)));
+  });
+  await finding("F007 slow handoff overwrites a newer owner", async () => {
+    const q = newProject("f007", { test: "node -e 0" });
+    begin(q, "T"); write(q.dir, "src/api.js", api); check(q, "T"); answer(pass(step, "STEP"));
+    const wait = path.join(root, "release");
+    const slow = spawn(process.execPath, [path.join(q.dir, ".agent-core/bin/work-progress.mjs"), "handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--step", "API", "--project", q.dir], { cwd: q.dir, env: { ...env, FAKE_WAIT: wait }, windowsHide: true });
+    let errors = ""; slow.stderr.on("data", chunk => { errors += chunk; });
+    const closed = new Promise(resolve => slow.once("close", resolve));
+    try {
+      for (let i = 0; i < 400 && !fs.existsSync(wait + ".started"); i++) await new Promise(resolve => setTimeout(resolve, 25));
+      q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "qa", "--unfinished", "form");
+      q.ok("update", "--task-id", "T", "--status", "IMPLEMENTING", "--agent", "qa", "--next", "QA action");
+    } finally { fs.writeFileSync(wait, ""); }
+    assert.notEqual(await closed, 0); assert.match(errors, /discarded/);
+    assert.deepEqual([q.job("T").current_agent, q.job("T").next_action, q.job("T").handoffs.length], ["qa", "QA action", 1]);
+  });
+  await finding("F008 removed quote credited to another file", () => {
+    const q = newProject("f008", { test: "node -e 0" });
+    write(q.dir, "old.js", "export function oldLogin() { return 'legacy'; }\n"); write(q.dir, "kept.js", "const keep = 1;\nconst dropped = 'gone';\n"); commit(q.dir);
+    start(q, "T"); fs.rmSync(path.join(q.dir, "old.js")); write(q.dir, "index.js", "export {};\n"); write(q.dir, "kept.js", "const keep = 1;\n"); check(q, "T");
+    const gone = file => pass([{ file, quote: "export function oldLogin()" }]);
+    answer(gone("index.js")); assert.match(q.fail("validate-work", "--task-id", "T"), /quoted text that is not in index\.js/);
+    answer(gone("old.js")); q.ok("validate-work", "--task-id", "T");
+    answer(pass([{ file: "kept.js", quote: "const dropped = 'gone'" }])); q.ok("validate-work", "--task-id", "T");
+  });
+  await finding("F009 and F010 work outside Git", () => {
+    const q = newProject("f009", { git: false });
+    write(q.dir, "old.js", "export const old = true;\n");
+    start(q, "T"); fs.rmSync(path.join(q.dir, "old.js"));
+    for (const file of ["never.js", "src/app.js"]) { answer(pass([{ file, quote: "deleted file: " + file }])); assert.match(q.fail("validate-work", "--task-id", "T"), /quoted text that is not in/); }
+    answer(pass([{ file: "old.js", quote: "deleted file: old.js" }]));
+    for (const provider of ["codex", "claude"]) q.ok("validate-work", "--task-id", "T", "--provider", provider);
+    q.ok(...done("T"));
+    const g = newProject("f010", { test: "node -e 0" }); start(g, "T"); write(g.dir, "src/api.js", api); check(g, "T");
+    answer(pass(step)); g.ok("validate-work", "--task-id", "T", "--provider", "codex");
+    assert(!JSON.parse(fs.readFileSync(env.FAKE_SEEN, "utf8")).args.includes("--skip-git-repo-check"), "the Git check was skipped inside a repository");
+  });
+  await finding("F011 review-only becomes implementation", () => {
+    const q = newProject("f011");
+    q.ok("start", "--task-id", "R", "--classification", "SMALL", "--review-only");
+    for (const status of ["IMPLEMENTING", "FIXING"]) assert.match(q.fail("update", "--task-id", "R", "--status", status, "--agent", "backend"), /review-only/i);
+    assert.match(q.fail("cycle", "--task-id", "R", "--kind", "implementation", "--evidence", "x"), /review-only/i);
+    q.ok("update", "--task-id", "R", "--status", "REVIEWING", "--agent", "reviewer");
+    for (let i = 0; i < 2; i++) q.ok("cycle", "--task-id", "R", "--kind", "prose");
+    assert.notEqual(q.job("R").status, "IMPLEMENTING", "the anti-slop guard turned a review into implementation");
+    q.ok(...done("R")); assert.equal(q.job("R").completion.proof_of_done, "NOT_APPLICABLE");
+  });
+  await finding("F012 Stop hook names another task", () => {
+    const q = newProject("f012", { test: "node -e 0" });
+    const say = (message, session) => { const r = exec(process.execPath, [path.join(q.dir, ".agent-core/bin/stop-gate.mjs")], { cwd: q.dir, input: JSON.stringify({ cwd: q.dir, session_id: session, last_assistant_message: message }) }); assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout).reason : null; };
+    const as = (session, run) => { env.CLAUDE_CODE_SESSION_ID = session; try { run(); } finally { delete env.CLAUDE_CODE_SESSION_ID; } };
+    start(q, "API"); start(q, "THEME");
+    assert.match(say("API is finished."), /API is not proven/);
+    const unclear = say("The work is finished."); assert(unclear && !/API|THEME/.test(unclear), "an ambiguous claim named a task");
+    q.ok("start", "--task-id", "R", "--classification", "SMALL", "--review-only"); q.ok(...done("R"));
+    assert.match(say("API is finished."), /API is not proven/);
+    as("one", () => start(q, "CART")); as("two", () => start(q, "MENU"));
+    assert.match(say("The work is finished.", "one"), /CART is not proven/); assert.match(say("The work is finished.", "two"), /MENU is not proven/);
+  });
+  assert.deepEqual(broken, []);
   console.log("Proof of done smoke test passed.");
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
