@@ -44,7 +44,8 @@ export function assertCoverage(job, plan = job.chunks) {
   }
 }
 
-function fingerprint(project, file) {
+export function fingerprint(project, file) {
+  if (!inputPath(file)) throw new Error("Invalid chunk input path.");
   let current = project;
   try {
     for (const segment of file.split("/")) {
@@ -64,7 +65,6 @@ function fingerprint(project, file) {
 export function chunkState(project, job) {
   const cache = new Map(), byId = new Map();
   function input(file) {
-    if (!inputPath(file)) throw new Error("Invalid chunk input path.");
     if (!cache.has(file)) cache.set(file, fingerprint(project, file));
     return cache.get(file);
   }

@@ -120,7 +120,13 @@ try {
   write("src/feature.js", "export function canCancel(user) { return Boolean(user); }\n");
   verify();
 
-  const broken = review("codex", "normal", 4);
+  const incremental = (...args) => review("codex", "normal", 4, ["--incremental", ...args]);
+  const broken = incremental();
+  assert.equal(broken.next.id, "BUG-OWNERSHIP");
+  const queued = incremental();
+  assert.equal(queued.action, "FIX");
+  assert.equal(queued.next.id, broken.next.id);
+  assert.equal(readJob().quality.review_attempt.run_id, broken.run_id, "A pending ID must suppress a redundant full review.");
   assert.equal(broken.verdict, "NOT READY", JSON.stringify(broken));
   assert.equal(readJob().quality.code_review.status, "FAIL");
   const initialArtifact = JSON.parse(fs.readFileSync(path.join(project, broken.report_path), "utf8"));
@@ -133,8 +139,17 @@ try {
   assert.equal(dropped.verdict, "VERIFICATION BLOCKED", "Silently dropping a known defect must block approval.");
 
   write("src/feature.js", "export function canCancel(user, booking) { return Boolean(user) && booking.userId === user.id; }\n");
+  const checked = incremental("--finding", "BUG-OWNERSHIP", "--check-script", "test",
+    "--depends-on", "tests/feature.test.mjs", "--evidence", "Inspected the caller and compared the booking owner.");
+  assert.equal(checked.action, "FINAL_REVIEW");
+  assert.equal(checked.check_status, "PASS");
+  assert.equal(readJob().quality.known_findings[0].id, "BUG-OWNERSHIP", "Local checks cannot close an ID.");
+  assert.equal(incremental().action, "REFRESH_CHECKS", "Avoid a full review with stale acceptance evidence.");
+  assert.equal(readJob().quality.review_attempt.run_id, dropped.run_id);
   verify();
-  const fixed = review("codex");
+  const fixed = review("codex", "normal", 0, ["--incremental"]);
+  assert.equal(readJob().quality.finding_ledger.entries[0].status, "RESOLVED");
+  assert.equal(review("codex", "normal", 0, ["--incremental"]).reused, true);
   assert.equal(fixed.verdict, "READY TO OPEN PR");
   assert.notEqual(fixed.run_id, broken.run_id);
   const fixedArtifact = JSON.parse(fs.readFileSync(path.join(project, fixed.report_path), "utf8"));

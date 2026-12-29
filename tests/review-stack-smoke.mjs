@@ -1,0 +1,124 @@
+#!/usr/bin/env node
+// Real local worktrees and checks, with the offline provider fixture used by
+// the PR readiness suite. The scheduler itself never invokes a reviewer.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const repo = fileURLToPath(new URL("../", import.meta.url));
+const runtime = path.join(repo, "pack/runtime");
+const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "web-kit-stack-"));
+const main = path.join(temporary, "main");
+const file = path.join(temporary, "stack.json");
+const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("CODEX_EXEC_SERVER_")));
+environment.CODEX_HOME = path.join(temporary, "provider");
+environment.WEB_KIT_CODE_REVIEW_CODEX_BIN = path.join(repo, "tests/fixtures/mock-code-review-provider.mjs");
+const stack = Array.from({ length: 6 }, (_, i) => ({
+  id: i + 1, project: "./worktree " + i, task_id: "PR-" + (i + 1),
+  branch: "fix/" + (i + 1), base: i ? "fix/" + i : "main",
+}));
+const cwd = row => path.resolve(temporary, row.project);
+function run(dir, bin, args, code = 0) {
+  const result = spawnSync(bin, args, { cwd: dir, encoding: "utf8", env: environment, timeout: 90000 });
+  assert.equal(result.status, code, [args.join(" "), result.error, result.stdout, result.stderr].join("\n"));
+  return result.stdout.trim();
+}
+const git = (dir, ...args) => run(dir, "git", args);
+function plan(code = 0, entries = stack) {
+  fs.writeFileSync(file, JSON.stringify(entries));
+  return JSON.parse(run(main, process.execPath, [path.join(runtime, "review-stack.mjs"), "--file", file], code));
+}
+const stateFile = (row, kind) => path.join(cwd(row), ".agent-core/state", kind, row.task_id + ".json");
+const read = name => JSON.parse(fs.readFileSync(name, "utf8"));
+
+function setup(row) {
+  const dir = cwd(row);
+  git(main, "worktree", "add", "-q", "-b", row.branch, dir, row.base);
+  const rules = path.join(dir, ".agent-core/rules");
+  fs.mkdirSync(rules, { recursive: true });
+  for (const name of ["scope-guard.mjs", "project-paths.mjs"]) fs.copyFileSync(path.join(repo, "pack/rules", name), path.join(rules, name));
+  const work = (command, ...args) => run(dir, process.execPath, [path.join(runtime, "work-progress.mjs"), command, "--task-id", row.task_id, ...args, "--compact"]);
+  work("start", "--classification", "SMALL", "--pr-bound");
+  run(dir, process.execPath, [path.join(rules, "scope-guard.mjs"), "start", "--task-id", row.task_id,
+    "--base", row.base, "--allow", "src/feature.js", "--intent", "Check the feature on this branch."]);
+  work("requirement-add", "--id", "REQ-001", "--description", "Enable the feature", "--acceptance", "The feature exports true.");
+  work("check-require", "--script", "test");
+  work("update", "--status", "IMPLEMENTING", "--agent", "builder");
+  fs.writeFileSync(path.join(dir, "src/feature.js"), "export const enabled = true; // " + row.id + "\n");
+  git(dir, "commit", "-qam", "enable feature " + row.id);
+  return () => {
+    work("check-run", "--check", "test");
+    work("requirement-verify", "--id", "REQ-001", "--result", "PASS", "--check-script", "test", "--evidence", "The direct feature assertion passed.");
+    const result = JSON.parse(run(dir, process.execPath, [path.join(runtime, "code-review.mjs"), "--task-id", row.task_id, "--provider", "codex", "--json"]));
+    assert.equal(result.verdict, "READY TO OPEN PR");
+  };
+}
+
+try {
+  fs.mkdirSync(environment.CODEX_HOME);
+  fs.mkdirSync(path.join(main, "src"), { recursive: true });
+  fs.writeFileSync(path.join(main, ".gitignore"), ".agent-core/\n");
+  fs.writeFileSync(path.join(main, "src/feature.js"), "export const enabled = false;\n");
+  fs.writeFileSync(path.join(main, "test.mjs"), 'import { enabled } from "./src/feature.js"; import assert from "node:assert/strict"; assert.equal(enabled,true);\n');
+  fs.writeFileSync(path.join(main, "package.json"), JSON.stringify({ private: true, type: "module", scripts: { test: "node test.mjs" } }));
+  git(main, "init", "-q", "-b", "main");
+  git(main, "config", "user.name", "Stack Test");
+  git(main, "config", "user.email", "stack@example.invalid");
+  git(main, "add", ".");
+  git(main, "commit", "-qm", "baseline");
+  const approve = stack.map(setup);
+  const [first, second] = stack;
+  const original = git(main, "show-ref", "--heads");
+  const initial = plan();
+  assert.equal(initial.action, "REVIEW");
+  assert.equal(initial.next.id, 1);
+  assert.equal(initial.next.project, fs.realpathSync(cwd(first)));
+  assert(initial.next.argv.includes("--incremental"));
+  assert.equal(initial.next.head, git(cwd(first), "rev-parse", "HEAD"));
+  assert.equal(initial.next.base_commit, git(main, "rev-parse", "HEAD"));
+  assert.equal(plan(2, [second, first]).action, "BLOCKED");
+  assert.equal(plan(2, [first, { ...second, id: first.id }]).action, "BLOCKED");
+  assert.equal(plan(2, [{ ...first, base: "main~1" }]).action, "BLOCKED");
+  assert.match(plan(4, [{ ...first, project: second.project }]).reason, /checked out/);
+  const foreign = path.join(temporary, "foreign");
+  git(main, "clone", "-q", "--local", main, foreign);
+  git(foreign, "branch", first.branch, "origin/" + first.branch);
+  git(foreign, "switch", "-q", second.branch);
+  assert.match(plan(4, [first, { ...second, project: foreign }]).reason, /one Git repository/);
+
+  const scope = stateFile(first, "scope");
+  const lock = read(scope);
+  fs.writeFileSync(scope, JSON.stringify({ ...lock, base: second.branch }));
+  assert.match(plan(4).reason, /actual scope/);
+  fs.writeFileSync(scope, JSON.stringify(lock));
+  approve[0]();
+  const pending = plan();
+  assert.equal(pending.verified, 1);
+  assert.equal(pending.next.id, 2);
+  const job = read(stateFile(first, "jobs"));
+  const artifact = path.join(cwd(first), job.quality.code_review.report_path);
+  const approved = fs.readFileSync(artifact);
+  fs.appendFileSync(artifact, "\n");
+  assert.equal(plan().next.id, 1, "A modified receipt must invalidate the parent approval.");
+  fs.writeFileSync(artifact, approved);
+  const source = path.join(cwd(first), "src/feature.js");
+  const bytes = fs.readFileSync(source);
+  fs.appendFileSync(source, "// changed parent\n");
+  assert.equal(plan().next.id, 1, "A modified parent must be reviewed again before its child.");
+  fs.writeFileSync(source, bytes);
+  for (const review of approve.slice(1)) review();
+  assert.deepEqual(plan(), { action: "COMPLETE", verified: 6, total: 6 });
+  assert.equal(git(main, "show-ref", "--heads"), original, "Scheduling must not change any branch.");
+
+  git(cwd(first), "commit", "-qm", "parent tip advanced", "--allow-empty");
+  const stale = plan(4);
+  assert.match(stale.reason, /missing the current tip/);
+  assert.equal(stale.verified, 1);
+  assert.equal(git(cwd(second), "branch", "--show-current"), second.branch);
+  console.log("Review stack smoke: PASS (six worktrees, current approvals, stale parent, branch and scope checks)");
+} finally {
+  fs.rmSync(temporary, { recursive: true, force: true });
+}

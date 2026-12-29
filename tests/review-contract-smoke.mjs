@@ -243,6 +243,10 @@ try {
   assert.deepEqual(job().quality.known_findings, []);
   assert.equal(work("report", "--task-id", task).engineering_quality.gate, "PASS");
 
+  assert.throws(() => validateReviewReport(bad, snap, job()), /new evidence for a reopened finding/);
+  const regression = { ...bad, findings: [{ ...bad.findings[0], reopening_evidence: "A new caller omits the same guard." }] };
+  assert.equal(validateReviewReport(regression, snap, job()).verdict, "NOT READY");
+
   // A human/external failure arriving mid-run is newer evidence as well.
   const pending = begin(); const pendingPath = artifact(pending);
   work("quality-review", "--task-id", task, "--reviewer", "external-reviewer", "--result", "FAIL", "--evidence", "Newly reported failing behavior must be investigated.");

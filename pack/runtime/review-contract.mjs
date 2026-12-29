@@ -264,10 +264,12 @@ export function validateReviewReport(report, snapshot, job) {
     if (b.status === "REVIEWED" && !b.files.length) throw new Error("Reviewed boundaries must identify their source paths.");
     if (b.status === "LIMITED") gaps.push("Interface review incomplete: " + b.name);
   }
+  const resolved = new Set(job.quality?.finding_ledger?.entries.filter(e => e.status === "RESOLVED").map(e => e.id));
   const findingIds = new Set();
   for (const f of report.findings) {
     if (!f || !safeId(f.id) || findingIds.has(f.id) || !["P0", "P1", "P2", "P3"].includes(f.severity)) throw new Error("Invalid or duplicate code-review finding.");
     findingIds.add(f.id); requirePath(f.file);
+    if (resolved.has(f.id)) requireText(f.reopening_evidence, "new evidence for a reopened finding");
     if (!(Number.isSafeInteger(f.line) && f.line > 0) && !text(f.symbol)) throw new Error("Finding requires a line or symbol.");
     for (const key of ["title", "trigger", "impact", "evidence", "recommendation"]) requireText(f[key], "finding " + key);
     if (f.severity !== "P3") failed = true;

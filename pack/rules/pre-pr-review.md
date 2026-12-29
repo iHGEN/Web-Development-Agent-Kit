@@ -108,7 +108,7 @@ Use the workflow's **existing Code Reviewer and quality-review evidence**. After
 
 Review the full eventual PR change set: merge base to feature HEAD, staged/unstaged work, relevant untracked files, and scope extensions. Use the scope result and inspect hunks even inside allowed files. Read the original intent and acceptance criteria, then examine actual source and affected callers independently of the builder's explanation.
 
-Use `--reuse-current` on the tracked code-review command to validate and reuse a matching current approval. Omit it for an explicitly fresh review. If code, tests, documentation, requirements, declared checks or relevant verification evidence change, re-review the affected behavior and downstream risks, then record a report for the current snapshot.
+Use `--incremental` for tracked repairs. It includes `--reuse-current`, which validates an existing approval before reuse. Omit both flags only for an explicitly fresh full review. If code, tests, documentation, requirements, declared checks or relevant verification evidence change, re-review the affected behavior and downstream risks, then record a report for the current snapshot.
 
 The reviewer's task is to find credible counterexamples: wrong inputs, unauthorized actions, empty/boundary data, failures, retries, concurrency, incompatible callers and incorrect state transitions as applicable. Verify that tests would expose those failures. Explain non-applicable cases. Do not demand a minimum number of findings, invent bugs, or turn personal style preferences into blockers.
 
@@ -143,9 +143,9 @@ For each actionable finding, report `P0` critical / `P1` high / `P2` medium / `P
 Run **this same review**, for all PR-bound sizes:
 
 ```bash
-node .agent-core/bin/code-review.mjs --task-id TASK-042 --provider codex
+node .agent-core/bin/code-review.mjs --task-id TASK-042 --provider codex --incremental
 # Public CLI equivalent, using the installed runtime without an update:
-npx @ihgen/web-kit code-review --task-id TASK-042 --provider codex
+npx @ihgen/web-kit code-review --task-id TASK-042 --provider codex --incremental
 ```
 
 `--provider auto` is the default and selects Codex. Per-run restrictions disable automatic approvals, lifecycle hooks, legacy notifications, both shell snapshot modes (`shell_snapshot` and `shell_snapshot_v2`), apps, plugins and configured MCP tools. Legacy shell snapshot startup can execute shell initialization outside the command sandbox. Before inference, preflights must verify effective feature values, configuration and managed requirements; missing or enabled snapshot flags block the review.
@@ -170,11 +170,34 @@ The report records examined files, requirement cases, affected boundaries, suppo
 
 The review also binds the registered spec's path, current contents and approval digest, plus material plan state. Read the complete specification even when it is ignored by Git or absent from the diff, and include its repository-relative path in `files_reviewed`. A changed/revoked spec or plan approval supersedes the current review attempt while preserving prior findings. After reapproval, start a fresh review; an old report cannot finish the new task state.
 
-## 3. Fix, re-test, re-review
+## 3. Fix one finding at a time
 
-The independent reviewer is **read-only**. For an authorized implementation or fix request, route verified, in-scope findings to the original responsible implementation worker. Fix P0/P1/P2 findings, regressions, and missing required coverage; treat P3 as optional unless it violates an acceptance criterion. Each fix must stay within the scope fence and pass targeted checks plus affected broader checks, security review and final integration validation when the change warrants them. For a standalone review-only request, return the findings and stop without entering this repair loop.
+The independent reviewer is **read-only**. Collect all confirmed findings in the first pass. Stop after reporting on review-only requests. For authorized repairs, use the same tracked task throughout.
 
-Re-run `scope-guard.mjs check`, rerun affected required checks, update acceptance evidence and invoke the independent reviewer on the resulting changes. The reviewer must explicitly address prior findings; omission is not resolution. Keep unchanged, already verified work valid. Limit one invocation to three review/fix passes, then report unresolved issues instead of looping indefinitely. A current unchanged report can be reused.
+1. On `FIX`, send only the next P0–P2 ID, its reproduction, relevant callers and suggested skills to the responsible worker. Inspect the original report, stay in scope and check the edited lines and dependent behavior. Keep unrelated improvements in the P3 backlog. A failed acceptance criterion still blocks approval.
+2. Run a targeted regression through the command below. Include each affected caller and test as a repository-relative `--depends-on` path. The script can be an npm script or a registered check ID. Use the returned next ID directly. A failed check keeps the current ID open. After two unsuccessful attempts, diagnose the cause and supply a different `--strategy` before retrying.
+3. On `FINAL_REVIEW` or `REFRESH_CHECKS`, refresh stale required checks, integration and acceptance evidence, then run the original `--incremental` command. Run any applicable security checks too. Only an independent full review can resolve prior IDs with evidence. A regression on a closed ID requires `reopening_evidence`. Report any remaining blockers after three review/fix passes in one invocation.
+
+```bash
+node .agent-core/bin/code-review.mjs --task-id TASK-042 --incremental --json \
+  --finding BUG-001 --check-script test:cancel --depends-on tests/cancel.mjs \
+  --evidence "Traced the owner check through the cancellation handler and its caller."
+```
+
+The finding file, declared dependencies, package scripts, requirements and base determine which local checks stay current. Only the full gate can approve the complete diff. A focused check always exits 4, including on `check_status: PASS`. Resume with `--incremental --json` to obtain the pending ID without another provider call. A missing provider or inconclusive review never counts as approval.
+
+### Stacked PRs
+
+Run `node .agent-core/bin/review-stack.mjs --file stack.json` before choosing the next PR. Supply a linear list of local worktrees in parent-first order. Resolve project paths relative to the manifest. Each pre-change scope must name its immediate parent as its base.
+
+```json
+[
+  {"id": 11, "project": "../first", "task_id": "PR-11", "branch": "fix/one", "base": "main"},
+  {"id": 12, "project": "../second", "task_id": "PR-12", "branch": "fix/two", "base": "fix/one"}
+]
+```
+
+Use current local refs. The scheduler verifies each earlier approval, returns just the first pending task and its argument array on `REVIEW`, and returns `COMPLETE` once all pass. It never fetches, edits branches or starts a reviewer. If a parent changes, check the reported reason, reconcile the child with its parent through the project's normal Git process and revalidate the stack. A dirty approved parent, mismatched scope or missing ancestor blocks progression.
 
 The result is one of:
 
