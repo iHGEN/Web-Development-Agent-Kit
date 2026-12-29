@@ -44,15 +44,15 @@ try {
   assert.throws(() => end(competing), /queue changed/);
   write("app/two.js", "new independent fix");
   assert.equal(next(), "two");
-  assert.equal(end(start("two")).action, "FINAL_REVIEW");
+  assert.equal(end(start("two")).action, "REVIEW_FIXES");
   write("app/other.js", "unrelated");
   assert.equal(next(), undefined, "the final gate still checks the complete source");
   write("caller.js", "changed after test");
   assert.equal(next(), "one", "a changed caller must reopen its local check");
-  assert.equal(end(start("one")).action, "FINAL_REVIEW");
+  assert.equal(end(start("one")).action, "REVIEW_FIXES");
   write("caller.js", "changed again");
   assert.equal(next(), "one", "retries remember the previously declared caller");
-  assert.equal(end(start("one")).action, "FINAL_REVIEW");
+  assert.equal(end(start("one")).action, "REVIEW_FIXES");
   write("app/package.json", '{"version":"2"}');
   assert.equal(next(), "one");
   write("app/package.json", "{}");

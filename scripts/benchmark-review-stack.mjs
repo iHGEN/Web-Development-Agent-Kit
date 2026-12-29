@@ -128,7 +128,7 @@ assert.equal(limit(${input}), ${expected});
         const focused = review(4, "--finding", id, "--check-script", script, "--evidence", `Added ${expression} and checked interior and boundary values.`);
         assert.equal(focused.check_status, "PASS", JSON.stringify(focused));
         assert.equal(focused.finding_id, id);
-        assert.equal(focused.action, script === min ? "FIX" : "FINAL_REVIEW");
+        assert.equal(focused.action, script === min ? "FIX" : "REVIEW_FIXES");
       } else {
         check(script);
         if (script === min) assert.equal(review(4).verdict, "NOT READY");
@@ -137,7 +137,9 @@ assert.equal(limit(${input}), ${expected});
     check(min);
     work("requirement-verify", "--id", "REQ-001", "--result", "PASS", "--check-script", max,
       "--evidence", "Both range scripts assert the interior and respective out-of-range input.");
-    const final = review(0);
+    // This comparison explicitly requests whole-PR approval, separately
+    // from an ordinary scoped fix review.
+    const final = incremental ? invoke("runtime/code-review", ["--provider", "codex", "--json", "--reuse-current"], 0) : review(0);
     assert.equal(final.verdict, "READY TO OPEN PR");
     assert.equal(work("update", "--status", "DONE", "--final-validation", "PASS").status, "DONE");
     const elapsed_ms = Math.round(performance.now() - begin) - (selection_ms - previous);

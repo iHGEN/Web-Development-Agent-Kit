@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
@@ -287,7 +288,7 @@ function appendEvidence(job, values, kind = "note") {
   for (const value of values) job.evidence.items.push({ kind, value: String(value), at: nowIso() });
   if (job.evidence.items.length > 200) job.evidence.items = job.evidence.items.slice(-200);
 }
-function loadJob(project, taskId) {
+export function loadJob(project, taskId) {
   const paths = statePaths(project, taskId);
   const job = readJson(paths.job, null);
   if (!job) throw new Error(`Job ${taskId} does not exist. Run 'start' first.`);
@@ -334,7 +335,7 @@ function jobSummary(job) {
     updated_at: job.updated_at,
   };
 }
-function writeJob(project, job) {
+export function writeJob(project, job) {
   const paths = statePaths(project, job.task_id);
   withJobLock(paths.job, () => {
     const previous = readJson(paths.job, null);
@@ -794,60 +795,65 @@ function printHelp() {
   report|audit --task-id <id>; benchmark --task-id <id> --against <other-id>\n\nOptions:\n  --project <path>   Project root, default current directory.\n\nFeature branches default to PR-bound work; use explicit --local-only/--review-only for those tasks. Detached HEAD needs explicit intent. Run code-review.mjs to produce the structured review artifact. Progress is evidence-weighted. SMALL skips formal planning, MEDIUM requires 3-6 approved bullets, LARGE/high-risk requires independent validator provenance for the current plan version, DONE is immutable unless explicitly reopened, two consecutive post-discovery meta-only cycles trigger the anti-slop guard, and two consecutive tagged attempts of the same no-progress action trigger a repeated-action alert. Telemetry fields are optional and must not be invented.`);
 }
 
-const args = process.argv.slice(2);
-const command = args[0];
-if (command === "check-require") {
-  // Child arguments are opaque, even when named --project, --help or --script.
-  // Normalize before any outer option lookup so their meaning stays with the
-  // registered command. Keep a trailing --arg for its missing-value error.
-  for (let i = 1; i < args.length - 1; i++) {
-    if (args[i] === "--arg") args.splice(i, 2, "--arg=" + args[i + 1]);
-  }
-}
-const project = path.resolve(getArg(args, "--project") || ".");
-try {
-  if (!command || command === "help" || hasArg(args, "--help") || hasArg(args, "-h")) { printHelp(); process.exitCode = 0; }
-  else {
-    let result;
-    if (command === "start") result = start(project, args.slice(1));
-    else if (command === "prepare-small") result = prepareSmall(project, args.slice(1));
-    else if (["chunk-plan", "chunk-next", "chunk-verify"].includes(command)) {
-      const { job } = loadJob(project, safeTaskId(getArg(args, "--task-id")));
-      if (job.status === "DONE" && command !== "chunk-next") throw new Error("DONE jobs are immutable.");
-      if (command === "chunk-verify") {
-        assertPlanReady(job);
-        assertSpecKitArtifactsCurrent(project, job, { requirePlan: true });
-        if (job.quality.required) assertSpecificationReady(job, project);
-      }
-      result = runChunks(project, command, job, name => getArg(args, name), writeJob);
-      if (result.result && result.result.status !== "PASS") process.exitCode = 1;
+// Scoped reviews share the revision lock and the same job invariants.
+if (process.argv[1] && pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url) main();
+
+function main() {
+  const args = process.argv.slice(2);
+  const command = args[0];
+  if (command === "check-require") {
+    // Child arguments are opaque, even when named --project, --help or --script.
+    // Normalize before any outer option lookup so their meaning stays with the
+    // registered command. Keep a trailing --arg for its missing-value error.
+    for (let i = 1; i < args.length - 1; i++) {
+      if (args[i] === "--arg") args.splice(i, 2, "--arg=" + args[i + 1]);
     }
-    else if (command === "update") result = update(project, args.slice(1));
-    else if (command === "plan-validate") result = planValidate(project, args.slice(1));
-    else if (command === "cycle") result = cycle(project, args.slice(1));
-    else if (command === "project-update") result = projectUpdate(project, args.slice(1));
-    else if (command === "show") result = show(project, args.slice(1));
-    else if (command === "speckit-import") result = runSpecKitImport(project, args.slice(1), loadJob, writeJob);
-    else if (QUALITY_COMMANDS.has(command)) result = runQualityCommand(project, command, args.slice(1), loadJob, writeJob);
-    else throw new Error(`Unknown command: ${command}`);
-    if (["start", "prepare-small", "update", "cycle", "plan-validate"].includes(command)) {
-      const job = result;
-      if (hasArg(args, "--compact")) {
-        result = { task_id: job.task_id, status: job.status, pr_bound: job.pr_bound, progress: job.progress };
-      }
-      const stop = budgetStop(job);
-      if (stop && job.status !== "DONE") result.stop = stop;
-      if (job.chunks && ["IMPLEMENTING", "FIXING"].includes(job.status) && command === "update") {
-        result.next_chunk = runChunks(project, "chunk-next", job, () => null, writeJob);
-      } else if (command === "start" || command === "prepare-small") {
-        const files = job.target_files || getAllArgs(args, "--file");
-        result.guidance = chunkGuidance(project, { title: job.title, files, taskId: job.task_id });
-        if (job.quality.required) result.guidance.planning = "Split independent outcomes with chunk-plan before plan-validate.";
-      }
-    }
-    process.stdout.write(`${JSON.stringify(result, null, hasArg(args, "--compact") ? 0 : 2)}\n`);
   }
-} catch (error) {
-  console.error(`Work Progress error: ${error.message}`);
-  process.exitCode = 1;
+  const project = path.resolve(getArg(args, "--project") || ".");
+  try {
+    if (!command || command === "help" || hasArg(args, "--help") || hasArg(args, "-h")) { printHelp(); process.exitCode = 0; }
+    else {
+      let result;
+      if (command === "start") result = start(project, args.slice(1));
+      else if (command === "prepare-small") result = prepareSmall(project, args.slice(1));
+      else if (["chunk-plan", "chunk-next", "chunk-verify"].includes(command)) {
+        const { job } = loadJob(project, safeTaskId(getArg(args, "--task-id")));
+        if (job.status === "DONE" && command !== "chunk-next") throw new Error("DONE jobs are immutable.");
+        if (command === "chunk-verify") {
+          assertPlanReady(job);
+          assertSpecKitArtifactsCurrent(project, job, { requirePlan: true });
+          if (job.quality.required) assertSpecificationReady(job, project);
+        }
+        result = runChunks(project, command, job, name => getArg(args, name), writeJob);
+        if (result.result && result.result.status !== "PASS") process.exitCode = 1;
+      }
+      else if (command === "update") result = update(project, args.slice(1));
+      else if (command === "plan-validate") result = planValidate(project, args.slice(1));
+      else if (command === "cycle") result = cycle(project, args.slice(1));
+      else if (command === "project-update") result = projectUpdate(project, args.slice(1));
+      else if (command === "show") result = show(project, args.slice(1));
+      else if (command === "speckit-import") result = runSpecKitImport(project, args.slice(1), loadJob, writeJob);
+      else if (QUALITY_COMMANDS.has(command)) result = runQualityCommand(project, command, args.slice(1), loadJob, writeJob);
+      else throw new Error(`Unknown command: ${command}`);
+      if (["start", "prepare-small", "update", "cycle", "plan-validate"].includes(command)) {
+        const job = result;
+        if (hasArg(args, "--compact")) {
+          result = { task_id: job.task_id, status: job.status, pr_bound: job.pr_bound, progress: job.progress };
+        }
+        const stop = budgetStop(job);
+        if (stop && job.status !== "DONE") result.stop = stop;
+        if (job.chunks && ["IMPLEMENTING", "FIXING"].includes(job.status) && command === "update") {
+          result.next_chunk = runChunks(project, "chunk-next", job, () => null, writeJob);
+        } else if (command === "start" || command === "prepare-small") {
+          const files = job.target_files || getAllArgs(args, "--file");
+          result.guidance = chunkGuidance(project, { title: job.title, files, taskId: job.task_id });
+          if (job.quality.required) result.guidance.planning = "Split independent outcomes with chunk-plan before plan-validate.";
+        }
+      }
+      process.stdout.write(`${JSON.stringify(result, null, hasArg(args, "--compact") ? 0 : 2)}\n`);
+    }
+  } catch (error) {
+    console.error(`Work Progress error: ${error.message}`);
+    process.exitCode = 1;
+  }
 }

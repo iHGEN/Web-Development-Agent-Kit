@@ -42,7 +42,7 @@ export function currentQueue(project, job) {
 
 export function focusAction(project, job, ledger) {
   const entry = ledger && nextFinding(ledger);
-  if (!entry) return { action: "FINAL_REVIEW" };
+  if (!entry) return { action: "REVIEW_FIXES" };
   const { id, severity, file, line, symbol, title, recommendation, attempts, requires_new_strategy } = entry;
   return {
     action: "FIX", next: { id, severity, file, line, symbol, title, recommendation, attempts, requires_new_strategy },

@@ -343,6 +343,21 @@ else {
   assert.equal(args[args.indexOf("--add-dir") + 1], path.dirname(contextFile), "Claude must be able to read the private context and diff.");
 }
 const context = JSON.parse(fs.readFileSync(contextFile, "utf8"));
+if (context.scope === "FEATURES") {
+  assert(args.at(-1).includes("Review only the affected features."));
+  assert.deepEqual(context.files, ["src/feature.js", "tests/feature.test.mjs"]);
+  const patch = fs.readFileSync(context.change_evidence, "utf8");
+  assert(patch.includes("src/feature.js") && !patch.includes("docs/change-evidence.md"));
+  assert(!context.snapshot && !context.untracked_files, "Scoped review received the whole PR inventory.");
+  recordAudit({ kind: "review", pid: process.pid, run_id: runId, context_file: contextFile, change_evidence: context.change_evidence, provider, args });
+  const report = {
+    summary: "Inspected the ownership test and handler.", files_reviewed: context.files,
+    features_reviewed: context.affected, findings: [], verification_gaps: [],
+    prior_findings: context.previous_findings.map(({ id }) => ({ id, status: "RESOLVED", evidence: "The handler compares booking.userId with user.id." })),
+  };
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(report) } }));
+  process.exit(0);
+}
 assert(context.original_intent && context.snapshot && context.report_schema, "Incomplete review context.");
 assert.equal(context.snapshot.publication_state, undefined, "Per-file publication hashes belong in the stored receipt.");
 assert.equal(context.snapshot.prior_findings, undefined, "Do not send findings twice to the reviewer.");

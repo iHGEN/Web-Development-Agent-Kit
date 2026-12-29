@@ -104,7 +104,11 @@ function schedule(entries, progress) {
       || job.quality?.review_attempt?.status === "RUNNING") fail("Resolve active or blocked work on " + branch + " first.");
     if (!approved(project, job)) {
       if (job.status === "DONE") fail("Reopen stale completed task " + task_id + " on " + branch + ".");
-      next = { ...entry, head, base_commit, argv: ["node", reviewer, "--project", project, "--task-id", task_id, "--incremental", "--json"] };
+      // Stack clearance is an explicit PR-wide operation. Never loop back
+      // to an already finished scoped review while waiting for that gate.
+      const mode = job.quality?.last_feature_review?.verdict === "PASS" && !job.quality.known_findings?.some(f => f.severity !== "P3")
+        ? "--reuse-current" : "--incremental";
+      next = { ...entry, head, base_commit, argv: ["node", reviewer, "--project", project, "--task-id", task_id, mode, "--json"] };
       break;
     }
     // A green working copy does not put the reviewed fix in the child's history.

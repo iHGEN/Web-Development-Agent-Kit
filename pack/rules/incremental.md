@@ -25,6 +25,34 @@ After approval and the first fix, run `node .agent-core/bin/work-progress.mjs ch
 
 ## Direct fix and reporting
 
-For a low-risk SMALL task with one npm check, after `start` and scope capture run `prepare-small --task-id FIX --id REQ-001 --description "Restore player" --acceptance "Player keeps their ID" --script test --compact` through work-progress.mjs. This registers the criterion and check together and enters implementation. Use ordinary check-run, requirement-verify and review after the fix. For other cases use the existing separate registration commands.
+For a low-risk SMALL task with one npm check, after `start` and scope capture run `prepare-small --task-id FIX --id REQ-001 --description "Restore player" --acceptance "Player keeps their ID" --script test --compact` through work-progress.mjs. This registers the criterion and check together and enters implementation. Use check-run, requirement-verify and the scoped fix review below. For other cases use the existing separate registration commands.
 
 Use `--compact` for mutation receipts. Use `show` or `report` for full state. Optional `--token-budget` and `--time-budget-ms` on start/update set a reported-token and wall-time limit for chunk boundaries. Wall time includes pauses. Token samples may be partial. Missing samples cannot protect a subscription limit. Do not automatically raise a limit. Use source search when graph status is unavailable, disabled, protected or fallback.
+
+## Feature dependencies
+
+For a tracked repair, use the existing PR-bound task and its pre-change scope. After the relevant checks, select only the file or files edited for this repair.
+
+```sh
+node .agent-core/bin/code-review.mjs --task-id RECONNECT --fix src/session.ts --json
+node .agent-core/bin/code-review.mjs --task-id RECONNECT --feature-status --json
+```
+
+Web Kit combines chunk dependencies with statically detectable relative JS/TS imports, including transitive consumers. For nested features and runtime links, an optional project file `.agent-core/features.json` takes the place of the chunk map. Paths in this map are exact and relative to the Git repository root. Use one node per independently reviewable unit. An optional `requirements` list names the applicable task criteria.
+
+```json
+[
+  {"id":"account","files":[]},
+  {"id":"session","parent":"account","files":["src/session.ts"]},
+  {"id":"photo","parent":"account","files":["src/photo.ts"]},
+  {"id":"name","parent":"account","files":["src/name.ts"]},
+  {"id":"room","files":["src/room.ts"],"depends_on":["session"]},
+  {"id":"screen","files":["src/screen.ts"],"depends_on":["room"]}
+]
+```
+
+Fixing `session` reviews `session`, `room` and `screen`. Fixing `room` reviews `room` and `screen`. The other account children stay untouched. Editing a parent's shared file includes its descendants. Shared paths select all owners. For multiple features in one file, the smallest automatic unit is that file.
+
+Checkpoints belong to the task. `REVIEWED` records the exact inputs last inspected. A relevant file, provider, contract or base change makes that receipt `STALE`. Unreviewed nodes are `PENDING`. A partially reviewed group shows `PARTIAL` until all its children pass. Failed and incomplete reviews remain visible. Repeating an already current fix can return `reused: true` without another model call. A scoped pass cannot complete the job or approve the PR.
+
+Aliases, computed imports, runtime registration, service contracts and other languages need explicit links. Use `--depends-on <caller-path>` for additional callers and tests. A failed inventory or unsafe path blocks scoped review. Never widen a repair to the whole PR automatically. See [the review routes](pre-pr-review.md#2-choose-the-review-scope).

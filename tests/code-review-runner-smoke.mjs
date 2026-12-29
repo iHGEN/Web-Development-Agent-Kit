@@ -141,19 +141,24 @@ try {
   write("src/feature.js", "export function canCancel(user, booking) { return Boolean(user) && booking.userId === user.id; }\n");
   const checked = incremental("--finding", "BUG-OWNERSHIP", "--check-script", "test",
     "--depends-on", "tests/feature.test.mjs", "--evidence", "Inspected the caller and compared the booking owner.");
-  assert.equal(checked.action, "FINAL_REVIEW");
+  assert.equal(checked.action, "REVIEW_FIXES");
   assert.equal(checked.check_status, "PASS");
   assert.equal(readJob().quality.known_findings[0].id, "BUG-OWNERSHIP", "Local checks cannot close an ID.");
-  assert.equal(incremental().action, "REFRESH_CHECKS", "Avoid a full review with stale acceptance evidence.");
+  const focused = review("codex", "normal", 0, ["--incremental"]);
+  assert.equal(focused.verdict, "FEATURES REVIEWED");
+  assert.deepEqual(focused.files, ["src/feature.js", "tests/feature.test.mjs"]);
+  assert.equal(review("codex", "normal", 0, ["--incremental"]).reused, true);
+  assert.notEqual(readJob().quality.code_review.status, "PASS");
   assert.equal(readJob().quality.review_attempt.run_id, dropped.run_id);
   verify();
-  const fixed = review("codex", "normal", 0, ["--incremental"]);
+  const fixed = review("codex", "normal", 0, ["--reuse-current"]);
   assert.equal(readJob().quality.finding_ledger.entries[0].status, "RESOLVED");
   assert.equal(review("codex", "normal", 0, ["--incremental"]).reused, true);
   assert.equal(fixed.verdict, "READY TO OPEN PR");
   assert.notEqual(fixed.run_id, broken.run_id);
   const fixedArtifact = JSON.parse(fs.readFileSync(path.join(project, fixed.report_path), "utf8"));
-  assert.equal(fixedArtifact.report.prior_findings[0].status, "RESOLVED", "Actual resolution evidence must survive a blocked attempt.");
+  assert.equal(fixedArtifact.report.prior_findings.length, 0, "The independent scoped report already resolved this ID.");
+  assert.equal(readJob().quality.finding_ledger.entries[0].status, "RESOLVED");
   assert.equal(readJob().quality.review_attempt.status, "COMPLETE");
   const allowRule = 'prefix_rule(pattern = ["node", ".codex/write-permission-marker.cjs"], decision = "allow")\n';
   // This legacy fixture uses a custom model transport. It must remain blocked

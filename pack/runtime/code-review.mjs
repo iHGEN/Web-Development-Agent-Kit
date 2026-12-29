@@ -8,6 +8,8 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { captureReviewSnapshot, sameReviewSnapshot, validateReviewReport, storeReviewArtifact } from "./review-contract.mjs";
+import { featurePrompt } from "./feature-review.mjs";
+import { runFeatureReview } from "./feature-runner.mjs";
 import { currentQueue, focusAction } from "./finding-focus.mjs";
 import { assertChunksComplete } from "./chunk-state.mjs";
 import { evaluateQuality, sourceDigest } from "./quality-pipeline.mjs";
@@ -23,19 +25,21 @@ function parseArgs(argv) {
   const options = { project: ".", taskId: null, provider: process.env.WEB_KIT_CODE_REVIEW_PROVIDER || "auto", timeoutMs: 180000, json: false, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const item = argv[i];
+    if (item === "--feature-status") { options.featureStatus = true; continue; }
     if (item === "--json") { options.json = true; continue; }
     if (item === "--incremental") { options.incremental = options.reuseCurrent = true; continue; }
     if (item === "--reuse-current") { options.reuseCurrent = true; continue; }
     if (item === "--help" || item === "-h") { options.help = true; continue; }
     const equal = item.indexOf("=");
     const name = equal < 0 ? item : item.slice(0, equal);
-    if (!["--project", "--task-id", "--provider", "--timeout", "--finding", "--check-script", "--evidence", "--strategy", "--depends-on"].includes(name)) throw new Error(`Unknown code-review option: ${name}`);
+    if (!["--project", "--task-id", "--provider", "--timeout", "--finding", "--check-script", "--evidence", "--strategy", "--depends-on", "--fix"].includes(name)) throw new Error(`Unknown code-review option: ${name}`);
     const value = equal < 0 ? argv[++i] : item.slice(equal + 1);
     if (!value || value.startsWith("--")) throw new Error(`${name} requires a value.`);
     if (name === "--project") options.project = value;
     else if (name === "--task-id") options.taskId = value;
     else if (name === "--provider") options.provider = value;
     else if (name === "--depends-on") (options.dependencies ??= []).push(value);
+    else if (name === "--fix") (options.fixes ??= []).push(value);
     else if (name === "--finding") options.finding = value;
     else if (name === "--check-script") options.script = value;
     else if (name === "--evidence") options.evidence = value;
@@ -50,7 +54,11 @@ function parseArgs(argv) {
   if (!options.help && (!/^[a-zA-Z0-9._-]{1,120}$/.test(options.taskId || "") || [".", ".."].includes(options.taskId))) {
     throw new Error("--task-id must name an existing task using a safe identifier.");
   }
-  if (!options.help && (options.finding || options.script || options.evidence || options.strategy || options.dependencies)
+  if (options.featureStatus && (options.fixes || options.finding || options.incremental || options.dependencies)) {
+    throw new Error("Use --feature-status by itself to inspect feature checkpoints.");
+  }
+  if (options.fixes && options.finding) throw new Error("Use --fix for review or --finding for a local regression check.");
+  if (!options.help && (options.finding || options.script || options.evidence || options.strategy || (options.dependencies && !options.fixes))
     && !(options.incremental && options.finding && options.script && options.evidence)) {
     throw new Error("Focused review requires --incremental --finding ID --check-script NAME --evidence TEXT.");
   }
@@ -58,7 +66,7 @@ function parseArgs(argv) {
 }
 
 function help() {
-  console.log(`Web Kit PR-Readiness Code Review\n\nUsage:\n  node .agent-core/bin/code-review.mjs --task-id TASK-042 [options]\n\nOptions:\n  --project <path>        Project root (default: current directory).\n  --task-id <id>          Existing PR-bound task with requirements and scope.\n  --provider <name>       auto | codex | claude | gemini (default: auto).\n  --timeout <seconds>     Provider time limit, 1–3600 (default: 180).\n  --incremental           Queue blockers and reuse validated approvals.\n  --finding <id>          Record one focused check with --check-script <npm-script>\n                          and --evidence <inspection notes>. Never grants approval.\n  --depends-on <path>     Also track a repository-relative caller or test (repeatable).\n  --strategy <text>       New approach after two failed attempts.\n  --reuse-current         Revalidate a passing current review before launching another.\n  --json                 Print the final result as JSON.\n\nRuns a fresh read-only reviewer and records its actual report through the\nstrict PR-readiness gate. This provider process does not resume the builder's\nsession. Ordinary "review these changes" requests use the host assistant\nchanges-analysis route, which does not require this command.\nAuto selects Codex. Claude currently returns VERIFICATION BLOCKED because\nmanaged lifecycle hooks cannot be disabled or inspected safely before inference.\nGemini is blocked because its read-only mode cannot preserve configured policies.\nExit 0: READY TO OPEN PR; exit 4: NOT READY or VERIFICATION BLOCKED.\n`);
+  console.log(`Web Kit PR-Readiness Code Review\n\nUsage:\n  node .agent-core/bin/code-review.mjs --task-id TASK-042 [options]\n\nOptions:\n  --project <path>        Project root (default: current directory).\n  --task-id <id>          Existing PR-bound task with requirements and scope.\n  --provider <name>       auto | codex | claude | gemini (default: auto).\n  --timeout <seconds>     Provider time limit, 1–3600 (default: 180).\n  --fix <path|id>          Review one fix and downstream callers (repeatable).\n  --feature-status         Show current feature checkpoints without a reviewer.\n  --incremental           Queue blockers and review tested fixes in scope.\n  --finding <id>          Record one focused check with --check-script <npm-script>\n                          and --evidence <inspection notes>. Never grants approval.\n  --depends-on <path>     Also track a repository-relative caller or test (repeatable).\n  --strategy <text>       New approach after two failed attempts.\n  --reuse-current         Revalidate a passing current review before launching another.\n  --json                 Print the final result as JSON.\n\nRuns a fresh read-only reviewer and records its actual report through the\nstrict PR-readiness gate. This provider process does not resume the builder's\nsession. Ordinary "review these changes" requests use the host assistant\nchanges-analysis route, which does not require this command.\nAuto selects Codex. Claude currently returns VERIFICATION BLOCKED because\nmanaged lifecycle hooks cannot be disabled or inspected safely before inference.\nGemini is blocked because its read-only mode cannot preserve configured policies.\nExit 0: successful requested operation. Only READY TO OPEN PR approves a PR. Exit 4: NOT READY or VERIFICATION BLOCKED.\n`);
 }
 
 function readState(project, relative) {
@@ -573,8 +581,8 @@ async function inspectCodexPermissions(provider, project, env, configuration, de
   return evidence;
 }
 
-async function invokeProvider(provider, project, repositoryRoot, contextFile, timeoutMs, runId) {
-  const prompt = reviewerPrompt(contextFile, provider.name);
+async function invokeProvider(provider, project, repositoryRoot, contextFile, timeoutMs, runId, scoped = false) {
+  const prompt = scoped ? featurePrompt(contextFile) : reviewerPrompt(contextFile, provider.name);
   let env = { ...process.env, WEB_KIT_CODE_REVIEW_ACTIVE: "1", WEB_KIT_CODE_REVIEW_PROJECT_ROOT: project, WEB_KIT_CODE_REVIEW_CONTEXT_FILE: contextFile, WEB_KIT_CODE_REVIEW_RUN_ID: runId, WEB_KIT_CONTEXT_SUPERVISOR_BYPASS: "1" };
   const deadline = Date.now() + timeoutMs;
   const configuration = [];
@@ -730,10 +738,15 @@ function printResult(options, result) {
   if (options.json) console.log(JSON.stringify(result));
   else {
     console.log(`Code review: ${result.verdict}`);
-    if (result.reused) console.log("Revalidated existing review " + result.run_id + ". No reviewer was launched.");
+    if (result.scope === "FEATURES") {
+      if (result.features) for (const row of result.features) console.log(row.id, row.status, row.files.join(", "));
+      else console.log(result.reused ? "Already reviewed:" : "Scoped review:", result.files.join(", "));
+      for (const item of result.findings || []) console.log(item.id, item.file, item.title);
+    }
+    if (result.reused && !result.scope) console.log("Revalidated existing review " + result.run_id + ". No reviewer was launched.");
     if (result.next) console.log(`Next: ${result.next.id} (${result.next.file}) ${result.next.title}`);
     if (result.next?.requires_new_strategy) console.log("Two unsuccessful repairs. Choose a different --strategy.");
-    if (result.action === "FINAL_REVIEW") console.log("Refresh required checks and acceptance evidence, then run --incremental again.");
+    if (result.action === "REVIEW_FIXES") console.log("Run --incremental to review only the tested fixes and their consumers.");
     if (result.report_path) console.log(`Report: ${result.report_path}`);
     for (const reason of result.reasons || []) console.log(`- ${reason}`);
   }
@@ -764,8 +777,15 @@ async function main(argv) {
   try {
     project = fs.realpathSync(path.resolve(options.project));
     let job = readState(project, `.agent-core/state/jobs/${options.taskId}.json`);
-    if (job.task_id !== options.taskId || job.status === "DONE") throw new Error("Review requires the matching active task; reopen a completed task first.");
+    if (job.task_id !== options.taskId || (job.status === "DONE" && !options.featureStatus)) throw new Error("Review requires the matching active task; reopen a completed task first.");
     if (job.pr_bound !== true) throw new Error("Code review requires PR protection. Mark this task --pr-bound and retain its pre-change scope snapshot.");
+    const scoped = async (fixes, dependencies = []) => {
+      const result = await runFeatureReview(project, { ...options, fixes, dependencies }, (file, root, id) =>
+        invokeProvider(chooseProvider(options.provider), project, root, file, options.timeoutMs, id, true));
+      printResult(options, result);
+      return ["FEATURES REVIEWED", "FEATURE STATUS"].includes(result.verdict) ? 0 : 4;
+    };
+    if (options.fixes || options.featureStatus) return await scoped(options.fixes || [], options.dependencies);
     if (options.incremental) {
       if (job.quality?.review_attempt?.status === "RUNNING") throw new Error("A review is in progress. Wait for its result.");
       if (options.finding) {
@@ -779,12 +799,15 @@ async function main(argv) {
           reasons: ["Inspect the finding and affected callers, then record the targeted check with --finding."] });
         return 4;
       }
-      if (ledger?.entries.some(e => e.status === "VERIFIED")) {
-        const blockers = evaluateQuality(job, project).before_review;
-        if (blockers.length) {
-          printResult(options, { task_id: job.task_id, verdict: "NOT READY", action: "REFRESH_CHECKS", reasons: blockers });
-          return 4;
-        }
+      const verified = ledger?.entries.filter(e => e.status === "VERIFIED") || [];
+      if (verified.length) {
+        return await scoped(verified.map(e => e.file), verified.flatMap(e => e.files.filter(f => f !== e.file)));
+      }
+      if (job.quality?.last_feature_review) return await scoped([]);
+      if (job.status === "FIXING" && !job.quality?.feature_baseline) {
+        printResult(options, { task_id: job.task_id, action: "SELECT_FIX", verdict: "NOT READY",
+          reasons: ["Name the edited path with --fix to limit review to the repair and its callers."] });
+        return 4;
       }
     }
     assertChunksComplete(project, job, job.chunks ? sourceDigest(project) : null);
@@ -800,6 +823,9 @@ async function main(argv) {
       const gate = evaluateQuality(job, project);
       const current = readState(project, `.agent-core/state/jobs/${options.taskId}.json`);
       if (JSON.stringify(current) !== JSON.stringify(job)) throw new Error("Task changed while revalidating the prior review.");
+      if (options.incremental && job.quality.feature_baseline && prior.change_digest !== gate.change_digest) {
+        return await scoped([]);
+      }
       if (options.incremental && gate.before_review?.length) {
         printResult(options, { task_id: job.task_id, verdict: "NOT READY", action: "REFRESH_CHECKS", reasons: gate.before_review });
         return 4;
@@ -810,6 +836,7 @@ async function main(argv) {
         return 0;
       }
     }
+    if (options.incremental && job.quality?.feature_baseline) return await scoped([]);
     runId = crypto.randomUUID();
     beginReview(project, options.taskId, runId);
     attemptStarted = true;

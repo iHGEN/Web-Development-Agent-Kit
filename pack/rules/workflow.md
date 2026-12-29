@@ -338,9 +338,9 @@ Update test/build evidence with `work-progress.mjs update`.
 
 Only invoke specialist reviewers relevant to the changed surface. Code Simplifier, performance, accessibility, API-contract, DevSecOps, SRE, etc. are targeted capabilities, not mandatory universal stages. For formal tasks, execute declared npm checks when available, verify individual requirements, and record an independent quality-review with current source evidence.
 
-**For tracked PR-bound work outside the standalone route:** run `node .agent-core/bin/code-review.mjs --task-id <id> --incremental --json`. For a stack, select the first pending task with `review-stack.mjs --file stack.json`. Follow [the repair steps](pre-pr-review.md#3-fix-one-finding-at-a-time) for `FIX`, `REFRESH_CHECKS` and `FINAL_REVIEW`. Omit the flag for an explicitly fresh full review.
+**For tracked PR-bound work outside the standalone route:** after fixing a problem, run targeted checks and `node .agent-core/bin/code-review.mjs --task-id <id> --fix <edited-path> --json`. Repeat `--fix` for multiple files. Inspect downstream compatibility and stop at `FEATURES REVIEWED` for that repair. Follow [the repair steps](pre-pr-review.md#3-fix-one-finding-at-a-time) for a queue of existing findings. Do not start a whole-PR review as a side effect of fixing a problem.
 
-The existing independent Code Reviewer collects all confirmed findings, tests realistic scenarios against the full diff and records the structured report through `quality-review --report`. A focused check only advances the repair queue. Require current acceptance evidence, checks, scope and independent approval for readiness. Missing essential evidence produces `VERIFICATION BLOCKED`.
+An explicit “review these changes” uses the standalone route for all current changes unless a selection was requested. Separate PR readiness still requires current acceptance evidence, checks, scope and independent whole-PR approval. For stacked PR readiness use `review-stack.mjs --file stack.json` parent first. Missing essential evidence produces `VERIFICATION BLOCKED`.
 
 Validation should inspect the actual diff/results; it should not recreate the original task analysis. Start with affected checks and expand only for demonstrated dependency/risk or a required gate; never run the same failing test again unchanged.
 

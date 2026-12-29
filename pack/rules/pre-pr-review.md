@@ -102,13 +102,23 @@ For jobs marked `--pr-bound`, the existing work-progress runtime rejects a passi
 
 If Git, the declared base, the task scope, or the pre-change snapshot is unavailable, do not claim the scope gate passed. Clearly report `VERIFICATION BLOCKED` before proposing a PR.
 
-## 2. One strict independent Code Review, reused for PR readiness
+## 2. Choose the review scope
+
+| Request | Action |
+| --- | --- |
+| Fix an issue | Run its checks and `code-review.mjs --task-id ID --fix path/to/file --json`. Stop after reviewing the fix and consumers. |
+| Review these changes | Use the existing standalone `changes-review.mjs` route for all current changes, unless the user selects a subset. |
+| Assess PR readiness | Validate the entire PR and all gates as described below. A scoped pass never grants readiness. |
+
+For a direct fix, repeat `--fix` per changed repository path or feature ID. Use `--depends-on path/to/caller` for a caller or test the runtime cannot discover. Unrelated staged or unstaged work stays outside the review packet. Use `--feature-status` with the task ID to inspect saved checkpoints without a provider call. See [feature dependencies](incremental.md#feature-dependencies).
+
+### Independent PR readiness
 
 Use the workflow's **existing Code Reviewer and quality-review evidence**. After implementation, required checks and applicable specialist validation, the Captain runs the dedicated review command. It launches a fresh read-only provider process and does not resume the builder's conversation. The configured model is preserved; a different role name alone is not proof that a separate review executed.
 
 Review the full eventual PR change set: merge base to feature HEAD, staged/unstaged work, relevant untracked files, and scope extensions. Use the scope result and inspect hunks even inside allowed files. Read the original intent and acceptance criteria, then examine actual source and affected callers independently of the builder's explanation.
 
-Use `--incremental` for tracked repairs. It includes `--reuse-current`, which validates an existing approval before reuse. Omit both flags only for an explicitly fresh full review. If code, tests, documentation, requirements, declared checks or relevant verification evidence change, re-review the affected behavior and downstream risks, then record a report for the current snapshot.
+Use `--reuse-current` to validate a matching approval before launching a full reviewer. Omit it for an explicitly fresh PR assessment. Never infer PR readiness from a successful process exit alone.
 
 The reviewer's task is to find credible counterexamples: wrong inputs, unauthorized actions, empty/boundary data, failures, retries, concurrency, incompatible callers and incorrect state transitions as applicable. Verify that tests would expose those failures. Explain non-applicable cases. Do not demand a minimum number of findings, invent bugs, or turn personal style preferences into blockers.
 
@@ -140,12 +150,12 @@ On Windows, external checks resolve recognized standard npm Node `.cmd` shims to
 
 For each actionable finding, report `P0` critical / `P1` high / `P2` medium / `P3` low, exact path and line/symbol, triggering conditions, impact, evidence/reproduction, and smallest safe fix. Investigate suspected issues before reporting them as confirmed. Record verification honestly and distinguish source reasoning from executed checks. Never fabricate a pass or weaken/delete checks to obtain approval.
 
-Run **this same review**, for all PR-bound sizes:
+For PR readiness at any task size, run the same reviewer.
 
 ```bash
-node .agent-core/bin/code-review.mjs --task-id TASK-042 --provider codex --incremental
+node .agent-core/bin/code-review.mjs --task-id TASK-042 --provider codex --reuse-current
 # Public CLI equivalent, using the installed runtime without an update:
-npx @ihgen/web-kit code-review --task-id TASK-042 --provider codex --incremental
+npx @ihgen/web-kit code-review --task-id TASK-042 --provider codex --reuse-current
 ```
 
 `--provider auto` is the default and selects Codex. Per-run restrictions disable automatic approvals, lifecycle hooks, legacy notifications, both shell snapshot modes (`shell_snapshot` and `shell_snapshot_v2`), apps, plugins and configured MCP tools. Legacy shell snapshot startup can execute shell initialization outside the command sandbox. Before inference, preflights must verify effective feature values, configuration and managed requirements; missing or enabled snapshot flags block the review.
@@ -176,7 +186,7 @@ The independent reviewer is **read-only**. Collect all confirmed findings in the
 
 1. On `FIX`, send only the next P0–P2 ID, its reproduction, relevant callers and suggested skills to the responsible worker. Inspect the original report, stay in scope and check the edited lines and dependent behavior. Keep unrelated improvements in the P3 backlog. A failed acceptance criterion still blocks approval.
 2. Run a targeted regression through the command below. Include each affected caller and test as a repository-relative `--depends-on` path. The script can be an npm script or a registered check ID. Use the returned next ID directly. A failed check keeps the current ID open. After two unsuccessful attempts, diagnose the cause and supply a different `--strategy` before retrying.
-3. On `FINAL_REVIEW` or `REFRESH_CHECKS`, refresh stale required checks, integration and acceptance evidence, then run the original `--incremental` command. Run any applicable security checks too. Only an independent full review can resolve prior IDs with evidence. A regression on a closed ID requires `reopening_evidence`. Report any remaining blockers after three review/fix passes in one invocation.
+3. On `REVIEW_FIXES`, run `code-review.mjs --task-id TASK-042 --incremental --json`. This sends only the tested fixes and downstream consumers to the independent reviewer. Each prior ID in that scope needs an explicit disposition. A regression on a resolved ID requires new evidence. Keep unrelated open findings. Report any remaining blockers after three review/fix passes in one invocation.
 
 ```bash
 node .agent-core/bin/code-review.mjs --task-id TASK-042 --incremental --json \
@@ -184,7 +194,7 @@ node .agent-core/bin/code-review.mjs --task-id TASK-042 --incremental --json \
   --evidence "Traced the owner check through the cancellation handler and its caller."
 ```
 
-The finding file, declared dependencies, package scripts, requirements and base determine which local checks stay current. Only the full gate can approve the complete diff. A focused check always exits 4, including on `check_status: PASS`. Resume with `--incremental --json` to obtain the pending ID without another provider call. A missing provider or inconclusive review never counts as approval.
+The `--finding` check exits 4 even on local success. Resume with `--incremental --json` for the next open ID. For a new direct repair use `--fix` from the start. Only `FEATURES REVIEWED` confirms the selected scope. Separately, before PR clearance refresh stale integration checks and acceptance evidence and require `READY TO OPEN PR`. A missing provider or inconclusive review never counts as approval.
 
 ### Stacked PRs
 
@@ -199,7 +209,7 @@ Run `node .agent-core/bin/review-stack.mjs --file stack.json` before choosing th
 
 Use current local refs. The scheduler verifies each earlier approval, returns just the first pending task and its argument array on `REVIEW`, and returns `COMPLETE` once all pass. It never fetches, edits branches or starts a reviewer. If a parent changes, check the reported reason, reconcile the child with its parent through the project's normal Git process and revalidate the stack. A dirty approved parent, mismatched scope or missing ancestor blocks progression.
 
-The result is one of:
+The PR readiness verdict is one of the following.
 
 - `READY TO OPEN PR`: no unresolved blocking findings, registered requirements satisfied, all required checks passed, scope check passed, structured independent review current.
 - `NOT READY`: known defect, failing applicable check, unapproved scope, or incomplete requirement.

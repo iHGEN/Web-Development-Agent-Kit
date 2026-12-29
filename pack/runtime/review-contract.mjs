@@ -195,7 +195,7 @@ export function captureReviewSnapshot(project, job, sourceDigest) {
     requirements_digest: reviewRequirementsDigest(job, project), evidence_digest: reviewContextDigest(job, project),
     specification,
     scope_digest: hash(JSON.stringify([scope.intent, scope.allowed_paths, scope.extensions, scope.base, scope.repository_root, scope.project_prefix])),
-    base: scope.base, base_commit: baseCommit, branch, merge_base: mergeBase, files,
+    base: scope.base, base_commit: baseCommit, branch, head, merge_base: mergeBase, files,
     publication_state: checked.publication_state,
     prior_findings: priorFindings,
     readonly_digest: hash(JSON.stringify([head, branch, index, status, source, checked.change_digest])),
@@ -265,6 +265,20 @@ export function validateReviewReport(report, snapshot, job) {
     if (b.status === "LIMITED") gaps.push("Interface review incomplete: " + b.name);
   }
   const resolved = new Set(job.quality?.finding_ledger?.entries.filter(e => e.status === "RESOLVED").map(e => e.id));
+  const assessment = validateFindings(report, snapshot.prior_findings, resolved);
+  failed ||= assessment.failed;
+  gaps.push(...assessment.gaps);
+  return {
+    verdict: failed ? "NOT READY" : gaps.length ? "VERIFICATION BLOCKED" : "READY TO OPEN PR",
+    reasons: [...(failed ? ["Confirmed blocking findings or failed acceptance scenarios remain."] : []), ...gaps],
+  };
+}
+
+// Shared finding and disposition rules. The caller checks report coverage
+// and supplies the applicable prior IDs for its own review scope.
+export function validateFindings(report, previousFindings, resolved = new Set()) {
+  let failed = false;
+  const gaps = [];
   const findingIds = new Set();
   for (const f of report.findings) {
     if (!f || !safeId(f.id) || findingIds.has(f.id) || !["P0", "P1", "P2", "P3"].includes(f.severity)) throw new Error("Invalid or duplicate code-review finding.");
@@ -274,7 +288,7 @@ export function validateReviewReport(report, snapshot, job) {
     for (const key of ["title", "trigger", "impact", "evidence", "recommendation"]) requireText(f[key], "finding " + key);
     if (f.severity !== "P3") failed = true;
   }
-  const previous = new Map((snapshot.prior_findings || []).map(f => [f.id, f]));
+  const previous = new Map((previousFindings || []).map(f => [f.id, f]));
   const dispositions = new Set();
   for (const d of report.prior_findings) {
     if (!d || !previous.has(d.id) || dispositions.has(d.id) || !["RESOLVED", "OPEN"].includes(d.status)) throw new Error("Invalid prior finding disposition.");
@@ -286,10 +300,7 @@ export function validateReviewReport(report, snapshot, job) {
     }
   }
   for (const id of previous.keys()) if (!dispositions.has(id)) gaps.push("Prior finding was silently omitted: " + id);
-  return {
-    verdict: failed ? "NOT READY" : gaps.length ? "VERIFICATION BLOCKED" : "READY TO OPEN PR",
-    reasons: [...(failed ? ["Confirmed blocking findings or failed acceptance scenarios remain."] : []), ...gaps],
-  };
+  return { failed, gaps };
 }
 
 function validateEnvelope(envelope, job) {

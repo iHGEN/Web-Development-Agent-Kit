@@ -1,0 +1,91 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { runFeatureReview } from "../pack/runtime/feature-runner.mjs";
+
+const kit = fileURLToPath(new URL("../", import.meta.url));
+const project = fs.mkdtempSync(path.join(os.tmpdir(), "kit-feature-"));
+const put = (file, data) => fs.writeFileSync(path.join(project, file), data);
+const run = (cmd, ...args) => execFileSync(cmd, args, { cwd: project, encoding: "utf8" });
+const git = (...args) => run("git", ...args);
+const work = (...args) => JSON.parse(run(process.execPath, path.join(kit, "pack/runtime/work-progress.mjs"), ...args, "--task-id", "FIX"));
+const options = { taskId: "FIX" };
+const features = [
+  { id: "profile", files: [] },
+  ...["name", "email", "photo"].map(id => ({ id, parent: "profile", files: [id + ".js"] })),
+  { id: "inbox", files: ["inbox.js"], depends_on: ["name"] },
+  { id: "dashboard", files: ["dashboard.js"] }, // discovered from the import
+];
+let calls = 0, patch;
+const check = async (fix, during, findings = []) => runFeatureReview(project, { ...options, fixes: fix ? [fix] : [] }, async file => {
+  const context = JSON.parse(fs.readFileSync(file));
+  calls++;
+  patch = fs.readFileSync(context.change_evidence, "utf8");
+  during?.();
+  return { provenance: { provider: "codex" }, report: {
+    summary: "Inspected these files.", files_reviewed: context.files, features_reviewed: context.affected,
+    findings, prior_findings: [], verification_gaps: [],
+  } };
+});
+const status = () => Object.fromEntries(JSON.parse(run(process.execPath, path.join(kit, "pack/runtime/code-review.mjs"),
+  "--task-id", "FIX", "--feature-status", "--json")).features.map(f => [f.id, f.status]));
+
+try {
+  git("init", "-qb", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.invalid");
+  fs.mkdirSync(path.join(project, ".agent-core/rules"), { recursive: true });
+  for (const name of ["scope-guard.mjs", "project-paths.mjs"]) {
+    fs.copyFileSync(path.join(kit, "pack/rules", name), path.join(project, ".agent-core/rules", name));
+  }
+  put(".gitignore", ".agent-core/\n");
+  put(".agent-core/features.json", JSON.stringify(features));
+  const files = features.flatMap(f => f.files);
+  for (const file of files) put(file, "export const value = 0;\n");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  git("switch", "-qc", "topic");
+  work("start", "--classification", "SMALL", "--pr-bound");
+  run(process.execPath, ".agent-core/rules/scope-guard.mjs", "start", "--task-id", "FIX", "--base", "main",
+    "--intent", "Update the profile", ...files.flatMap(file => ["--allow", file]));
+  work("update", "--status", "IMPLEMENTING", "--agent", "worker");
+  for (const file of files) put(file, "export const value = 1;\n");
+  put("dashboard.js", 'export {value} from "./inbox.js";\n');
+  git("commit", "-qam", "changes to three features");
+  assert.deepEqual((await check("email.js")).affected, ["email"]);
+  assert(!patch.includes("inbox.js"));
+  assert.deepEqual((await check("name")).affected, ["dashboard", "inbox", "name"]);
+  assert(!patch.includes("email.js") && !patch.includes("photo.js"));
+  assert.equal((await check("name")).reused, true);
+  assert.equal(calls, 2);
+  assert.deepEqual(status(), { profile: "PARTIAL", name: "REVIEWED", email: "REVIEWED", photo: "PENDING", inbox: "REVIEWED", dashboard: "REVIEWED" });
+  put("name.js", "export const value = 2;\n");
+  assert.deepEqual(status(), { profile: "STALE", name: "STALE", email: "REVIEWED", photo: "PENDING", inbox: "STALE", dashboard: "STALE" });
+  await check("name");
+  assert.match(patch, /-export const value = 1;/);
+  assert(!patch.includes("inbox.js"), "The last reviewed commit is the patch baseline.");
+  put("inbox.js", "export const value = 3;\n");
+  assert.deepEqual((await check()).affected, ["dashboard", "inbox"]);
+  assert.equal((await check("email")).reused, true);
+  await assert.rejects(check("unknown"), /Select a changed/);
+  await assert.rejects(check("photo", () => put("photo.js", "export const value = 4;\n")), /changed during/);
+  assert.equal(status().photo, "PENDING");
+  await check("photo");
+  assert.equal(status().profile, "REVIEWED", "The parent needs all three current child reviews.");
+  put("name.js", "export const value = 5;\n");
+  const consumerBug = { id: "VIEW", severity: "P1", file: "dashboard.js", line: 1, title: "Incorrect label",
+    trigger: "Render at five", evidence: "The display renders an outdated value.", impact: "Stale label", recommendation: "Update the consumer." };
+  assert.equal((await check("name", null, [consumerBug])).verdict, "NOT READY");
+  const result = status();
+  assert.equal(result.name, "REVIEWED");
+  assert.equal(result.inbox, "REVIEWED");
+  assert.equal(result.dashboard, "FAIL");
+  assert.equal(work("report").engineering_quality.gate, "BLOCKED");
+  console.log("Feature review integration: PASS (nested and mixed dependencies, version reuse, stale evidence and scope)");
+} finally {
+  fs.rmSync(project, { recursive: true, force: true });
+}

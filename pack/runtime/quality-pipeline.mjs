@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Evidence-backed specification, executed checks, and efficiency reports for Web Kit.
 // Quality data augments existing job state; it does not replace the canonical workflow.
+import { rememberFull } from "./feature-state.mjs";
 import { updateLedger } from "./finding-ledger.mjs";
 import { startFocus, finishFocus } from "./finding-focus.mjs";
 import { refreshChunkGraph } from "./chunk-guidance.mjs";
@@ -739,6 +740,8 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
         at: now(),
       };
       quality.review_attempt = { ...attempt, status: "COMPLETE", completed_at: now() };
+      delete quality.last_feature_review;
+      if (result.verdict === "READY TO OPEN PR") rememberFull(job, snapshot, result.envelope.report, result.envelope.run_id);
     } else {
       const result = String(arg(args, "--result") || "").toUpperCase();
       if (!["PASS", "FAIL", "BLOCKED"].includes(result)) throw new Error("--result must be PASS, FAIL, or BLOCKED.");
