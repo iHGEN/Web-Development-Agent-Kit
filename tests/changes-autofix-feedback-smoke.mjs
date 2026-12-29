@@ -44,7 +44,7 @@ function assertRedacted(prompt) {
   }
 }
 
-async function scenario(name, { persistent = false, unsupportedReporter = false, largeDiagnostics = false, missingEvidence = null } = {}) {
+async function scenario(name, { persistent = false, unsupportedReporter = false, largeDiagnostics = false, missingEvidence = null, repeatedReview = false, exhaust = false } = {}) {
   const project = path.join(root, name);
   const remote = path.join(root, `${name}-remote.git`);
   const prMarker = path.join(root, `${name}-unexpected-pr`);
@@ -57,7 +57,7 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
     return result.stdout.trim();
   };
   const sourceFile = path.join(project, "src/feature.mjs");
-  let attempt = 0;
+  let attempt = 0, firstCandidate;
   let checks = 0;
   let runError;
   let runResult;
@@ -95,22 +95,15 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
           prompts.push({ phase, prompt });
           if (phase === "fix") {
             attempt++;
-            if (attempt > 1) {
+            if (attempt > 1 && !repeatedReview) {
               const previous = feedbackFrom(prompt);
               assert.equal(previous.gate, "BLOCKED");
               assert(prompt.includes(verifierMarker), "Later fixers need the verifier's diagnosis.");
               assertRedacted(prompt);
-              if (missingEvidence) {
-                assert.match(previous.evidence_gap, missingEvidence === "events" ? /no command execution events/i : /none matched a supported validation command/i,
-                  "Missing execution/check evidence must explain what the next verification needs.");
-              } else if (unsupportedReporter) {
-                assert(previous.diagnostics.some(item => item.reasons.some(reason => /supported runner\/options/.test(reason))),
-                  "Unsupported evidence needs a concrete command-format diagnostic.");
-              } else {
-                assert(prompt.includes(assertionMarker), "Later fixers need the actual failed assertion output.");
-              }
+              assert(prompt.includes(assertionMarker), "Later fixers need the actual failed assertion output.");
+              if (largeDiagnostics) assert(previous.diagnostics_omitted > 0, "Capped diagnostics must disclose omitted records.");
             }
-            if (unsupportedReporter || missingEvidence || (!persistent && attempt > 1)) {
+            if (repeatedReview || unsupportedReporter || missingEvidence || (!persistent && attempt > 1)) {
               fs.writeFileSync(path.join(cwd, "src/feature.mjs"), "export const value = 1;\n// Repair verified with independent diagnostic evidence.\n");
             }
             return { report: "Fixture fixer completed its scoped pass.", commands: [] };
@@ -118,11 +111,26 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
           if (phase === "verify") {
             checks++;
             assert.match(prompt, /explicitly use --test-reporter=tap/, "Verifier instructions must match Node's evidence gate.");
-            const reporter = unsupportedReporter && attempt === 1 ? "spec" : "tap";
+            if ((unsupportedReporter || missingEvidence) && checks === 2) {
+              assert.equal(attempt, 1, "Evidence-only retry must not run the fixer again.");
+              assert.notEqual(cwd, firstCandidate, "Retry must use a clean checkout.");
+              assert(!fs.existsSync(firstCandidate), "Failed checkout must be retired before retry.");
+              const previous = feedbackFrom(prompt);
+              assert.equal(previous.gate, "BLOCKED");
+              assert(prompt.includes(verifierMarker));
+              assertRedacted(prompt);
+              if (missingEvidence) {
+                assert.match(previous.evidence_gap, missingEvidence === "events" ? /no command execution events/i : /none matched a supported validation command/i);
+              } else {
+                assert(previous.diagnostics.some(item => item.reasons.some(reason => /supported runner\/options/.test(reason))));
+              }
+            }
+            if (checks === 1) firstCandidate = cwd;
+            const reporter = unsupportedReporter && checks === 1 ? "spec" : "tap";
             const args = ["--test", `--test-reporter=${reporter}`, "tests/feature.test.mjs"];
             const result = spawnSync(process.execPath, args, { cwd, encoding: "utf8", windowsHide: true, timeout: 10000 });
             assert.ifError(result.error);
-            assert.equal(result.status, unsupportedReporter || missingEvidence || (!persistent && attempt > 1) ? 0 : 1);
+            assert.equal(result.status, repeatedReview || unsupportedReporter || missingEvidence || (!persistent && attempt > 1) ? 0 : 1);
             if (result.status !== 0) assert(result.stdout.includes(assertionMarker), "The fixture must execute a real failing assertion.");
             const sensitiveDiagnostics = `\n${providerSecret}\n${environmentSecret}\npassword=${passwordSecret}\n`
               + JSON.stringify({ password: quotedSecrets[0], api_key: quotedSecrets[1], apiKey: quotedSecrets[2], "api-key": quotedSecrets[3] })
@@ -137,15 +145,15 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
             // Model a harmless command string that mentions a credential. Its
             // summary must be redacted as well as the failed output excerpt.
             commands.push({ command: `echo ${providerSecret}`, exitCode: 0, output: "fixture diagnostic" });
-            if (largeDiagnostics) {
+            if (largeDiagnostics || repeatedReview) {
               for (let index = 0; index < 40; index++) {
-                commands.push({ command: `echo diagnostic-${index}`, exitCode: 1,
+                commands.push({ command: `echo diagnostic-${index}`, exitCode: repeatedReview ? 0 : 1,
                   output: `fixture detail ${index}:\n${"x".repeat(9000)}\n${sensitiveDiagnostics}` });
               }
             }
             return {
               report: `${verifierMarker}: ${result.status ? "The feature assertion failed." : "Actual tests completed."}${sensitiveDiagnostics}${largeDiagnostics ? "\u0000".repeat(12000) : ""}`,
-              commands: missingEvidence && attempt === 1
+              commands: missingEvidence && (checks === 1 || exhaust)
                 ? missingEvidence === "events" ? [] : [{ command: "echo inspected source", exitCode: 0, output: "readable source" }]
                 : commands,
             };
@@ -154,12 +162,10 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
           const observed = feedbackFrom(prompt);
           assert(prompt.includes(verifierMarker), "The final reviewer needs the verifier summary.");
           assertRedacted(prompt);
-          if (persistent || (!unsupportedReporter && !missingEvidence && attempt === 1)) {
-            assert(prompt.includes(assertionMarker), "The final reviewer needs the actual failed assertion.");
-          }
-          if (largeDiagnostics) {
-            assert(observed.diagnostics_omitted > 0, "Capped diagnostics must disclose omitted records.");
+          assert.equal(observed.gate, "PASS", "Do not request final review on blocked verification.");
+          if (repeatedReview) {
             assert.match(prompt, /additional command events omitted/, "The command-summary cap must be explicit.");
+            return { report: "A finding is still unresolved.\nPR readiness: NOT READY", commands: [] };
           }
           return { report: `Fixture review consumed the actual verifier feedback.\nUnresolved findings (JSON): []\nRemaining P0-P2 findings: none\nPR readiness: ${observed.gate === "PASS" ? "READY TO OPEN PR" : "VERIFICATION BLOCKED"}`, commands: [] };
         },
@@ -169,16 +175,20 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
     assert.equal(git(["--git-dir", remote, "for-each-ref", "--format=%(refname)", "refs/heads/review-fix"]), "",
       "Failed verification must not push a branch.");
     assert.equal(git(["show", ":src/feature.mjs"]), originalIndex, "Feedback recovery must preserve the original index.");
-    if (persistent) {
-      assert.match(runError?.message || "", /NOT READY after three passes/);
+    if (persistent || repeatedReview || exhaust) {
+      assert.match(runError?.message || "", repeatedReview ? /Unchanged candidate and review findings/
+        : exhaust ? /Verification evidence retry exhausted/ : /same checks failed twice/);
       assert.match(runError.message, /Isolated worktree retained for recovery/);
-      assert.equal(attempt, 3);
-      assert.equal(checks, 3);
+      assert.equal(attempt, exhaust ? 1 : 2);
+      assert.equal(checks, 2);
+      assert.equal(prompts.filter(p => p.phase === "re-review").length, repeatedReview ? 2 : 0);
       assert.equal(fs.readFileSync(sourceFile, "utf8"), originalSource);
     } else {
       assert.ifError(runError);
       assert.match(runResult, /COMPLETED LOCALLY/);
-      assert.equal(attempt, 2, "Only a new verification and review may accept the repaired second pass.");
+      assert.deepEqual(prompts.map(p => p.phase), unsupportedReporter || missingEvidence
+        ? ["fix", "verify", "verify", "re-review"]
+        : ["fix", "verify", "fix", "verify", "re-review"]);
       assert.equal(checks, 2);
       assert.match(fs.readFileSync(sourceFile, "utf8"), /Repair verified with independent diagnostic evidence/);
     }
@@ -210,9 +220,11 @@ try {
   const formatRecovered = await scenario("supported-reporter-recovery", { unsupportedReporter: true });
   await scenario("missing-command-events", { missingEvidence: "events" });
   await scenario("missing-recognized-checks", { missingEvidence: "checks" });
+  await scenario("persistent-evidence-gap", { missingEvidence: "events", exhaust: true });
+  await scenario("persistent-review", { repeatedReview: true });
   const blocked = await scenario("persistent-failure", { persistent: true, largeDiagnostics: true });
   process.stdout.write = write;
-  console.log(`Auto-fix verification feedback: PASS (real TAP failure repaired in ${repaired.attempts} passes; unsupported reporter corrected in ${formatRecovered.attempts}; missing-event/check diagnostics recovered; persistent failure blocked after ${blocked.attempts}; bounded and redacted diagnostic handoff).`);
+  console.log(`Auto-fix verification feedback: PASS (real TAP failure repaired in ${repaired.attempts} passes; unsupported reporter corrected in ${formatRecovered.checks} verifications, ${formatRecovered.attempts} fixer; missing-event/check diagnostics recovered; persistent failure blocked after ${blocked.attempts}; bounded and redacted diagnostic handoff).`);
 } finally {
   process.stdout.write = write;
   if (previousSecret === undefined) delete process.env.WEB_KIT_FEEDBACK_TEST_API_KEY;

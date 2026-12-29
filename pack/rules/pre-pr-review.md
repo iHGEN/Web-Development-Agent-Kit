@@ -108,7 +108,7 @@ Use the workflow's **existing Code Reviewer and quality-review evidence**. After
 
 Review the full eventual PR change set: merge base to feature HEAD, staged/unstaged work, relevant untracked files, and scope extensions. Use the scope result and inspect hunks even inside allowed files. Read the original intent and acceptance criteria, then examine actual source and affected callers independently of the builder's explanation.
 
-Reuse a current report instead of scheduling another full review. If code, tests, documentation, requirements, declared checks or relevant verification evidence change, re-review the affected behavior and downstream risks, then record a report for the current snapshot.
+Use `--reuse-current` on the tracked code-review command to validate and reuse a matching current approval. Omit it for an explicitly fresh review. If code, tests, documentation, requirements, declared checks or relevant verification evidence change, re-review the affected behavior and downstream risks, then record a report for the current snapshot.
 
 The reviewer's task is to find credible counterexamples: wrong inputs, unauthorized actions, empty/boundary data, failures, retries, concurrency, incompatible callers and incorrect state transitions as applicable. Verify that tests would expose those failures. Explain non-applicable cases. Do not demand a minimum number of findings, invent bugs, or turn personal style preferences into blockers.
 

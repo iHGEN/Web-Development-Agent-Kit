@@ -96,6 +96,7 @@ export function reviewRequirementsDigest(job, project) {
     task_id: job.task_id, title: job.title, pr_bound: Boolean(job.pr_bound),
     requirements: (job.quality?.requirements || []).map(r => [r.id, r.description, r.acceptance]),
     required_checks: job.quality?.required_checks || [],
+    ...(job.chunks ? { chunks: job.chunks.map(({ pass, failure, ...item }) => item), integration: job.integration.check } : {}),
     specification: reviewSpecification(job, project),
     plan: job.governance?.plan_required ? {
       version: job.plan?.version, bullets: job.plan?.bullets, status: job.plan?.status,
@@ -150,27 +151,35 @@ export function captureReviewSnapshot(project, job, sourceDigest) {
   const branch = git(repository, ["branch", "--show-current"]).trim();
   const head = git(repository, ["rev-parse", "--verify", "HEAD"]).trim();
   const baseCommit = git(repository, ["rev-parse", "--verify", `${scope.base}^{commit}`]).trim();
-  const mergeBase = git(repository, ["merge-base", scope.base, "HEAD"]).trim();
+  const mergeBase = baseCommit === head ? head : git(repository, ["merge-base", baseCommit, head]).trim();
   const index = git(repository, ["ls-files", "--stage", "-z"]);
-  const tracked = new Set([
-    ...git(repository, ["ls-files", "-z"]).split("\0"),
-    ...git(repository, ["ls-tree", "-r", "--name-only", "-z", "HEAD", "--", layout.statePrefix]).split("\0"),
-    ...git(repository, ["ls-tree", "-r", "--name-only", "-z", mergeBase, "--", layout.statePrefix]).split("\0"),
-  ].filter(Boolean));
-  const generated = file => file.startsWith(layout.statePrefix) && !tracked.has(file);
   const lists = [
-    ["diff", "--name-only", "--no-renames", "-z", mergeBase, "HEAD"],
-    ["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD"],
+    ...(mergeBase === head ? [] : [["diff", "--name-only", "--no-renames", "-z", mergeBase, head]]),
+    ["diff", "--cached", "--name-only", "--no-renames", "-z", head],
     ["diff", "--name-only", "--no-renames", "-z"],
     ["ls-files", "--others", "--exclude-standard", "-z"],
   ];
-  const files = [...new Set(lists.flatMap(args => git(repository, args).split("\0").filter(Boolean)))].filter(f => !generated(f)).sort();
+  const paths = new Set(lists.flatMap(args => git(repository, args).split("\0").filter(Boolean)));
+  const records = git(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"]).split("\0").filter(Boolean);
+  // Ignore only untracked bookkeeping. Projects that ignore state entirely
+  // need no additional history queries. Keep this inventory independent of
+  // the installed scope guard and compare the exact publication paths below.
+  let tracked;
+  const generated = file => {
+    if (!file.startsWith(layout.statePrefix)) return false;
+    tracked ??= new Set([
+      ...git(repository, ["ls-files", "-z", "--", layout.statePrefix]).split("\0"),
+      ...git(repository, ["ls-tree", "-r", "--name-only", "-z", head, "--", layout.statePrefix]).split("\0"),
+      ...(mergeBase === head ? [] : git(repository, ["ls-tree", "-r", "--name-only", "-z", mergeBase, "--", layout.statePrefix]).split("\0")),
+    ]);
+    return !tracked.has(file);
+  };
+  const files = [...paths].filter(f => !generated(f)).sort();
   if (!files.length || files.length > 5000 || files.some(f => !safeRelative(f))) throw new Error("Review change list is empty, unsafe, or too large.");
   if (checked.publication_head !== head || !validPublicationState(checked.publication_state, files)) {
     throw new Error("Scope guard supplied no current publication evidence. Update the installed guard and rerun review on unchanged source.");
   }
-  const status = git(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"])
-    .split("\0").filter(entry => entry && !generated(entry.slice(3))).join("\0");
+  const status = records.filter(entry => !generated(entry.slice(3))).join("\0");
   const source = sourceDigest(project);
   let priorFindings = job.quality?.known_findings || [];
   if (!Array.isArray(job.quality?.known_findings) && job.quality?.code_review?.report_path) {

@@ -155,13 +155,31 @@ function findCodexSessionFile(threadId) {
   return newest?.file || null;
 }
 
+// A context-window percentage or last request size cannot establish consumption.
+// Only consecutive, complete cumulative counters from the same session can.
+function tokenTotals(input, output) {
+  return Number.isSafeInteger(input) && input >= 0 && Number.isSafeInteger(output) && output >= 0
+    ? { input, output } : null;
+}
+
 function codexContext(threadId) {
   const file = findCodexSessionFile(threadId);
   if (!file) return null;
   const lines = tailText(file).split(/\r?\n/).filter(Boolean).reverse();
+  // Session lookup may fall back to a different thread for legacy context
+  // reporting. Never attribute another thread's tokens to this job.
+  const exact = typeof threadId === "string" && threadId && path.basename(file).endsWith("-" + threadId + ".jsonl");
+  let totals;
   for (const line of lines) {
     const event = readJsonText(line, null);
     if (!event) continue;
+    if (exact && totals === undefined && event.type === "event_msg") {
+      const payload = event.payload;
+      if (payload?.type === "token_count") {
+        const total = payload.info?.total_token_usage ?? payload.total_token_usage;
+        totals = tokenTotals(total?.input_tokens, total?.output_tokens);
+      } else if (payload?.type === "task_started") totals = null;
+    }
     let found = null;
     walkObject(event, (obj) => {
       if (found) return;
@@ -183,9 +201,9 @@ function codexContext(threadId) {
         };
       }
     });
-    if (found) return found;
+    if (found) return { ...found, totals };
   }
-  return null;
+  return totals ? { totals } : null;
 }
 
 function writeTelemetryAndMaybeRequest(provider, sessionId, percent, source, extra = {}, boundarySource = null) {
@@ -405,7 +423,7 @@ function planGateReady(job) {
     && Number(job.plan?.validator?.plan_version) === Number(job.plan?.version || 0);
 }
 
-function invokeWorkProgress(paths, job, kind, evidence) {
+function invokeWorkProgress(paths, job, kind, evidence, usage) {
   if (!fs.existsSync(paths.workProgress) || !job?.task_id) return false;
   const result = spawnSync(process.execPath, [
     paths.workProgress,
@@ -414,6 +432,7 @@ function invokeWorkProgress(paths, job, kind, evidence) {
     "--kind", kind,
     "--project", paths.project,
     ...(evidence ? ["--evidence", evidence] : []),
+    ...(usage ? ["--input-tokens", String(usage.input), "--output-tokens", String(usage.output)] : []),
   ], {
     cwd: paths.project,
     encoding: "utf8",
@@ -423,11 +442,14 @@ function invokeWorkProgress(paths, job, kind, evidence) {
   return !result.error && result.status === 0;
 }
 
-function recordProviderTurn(provider, sessionId, turnKey) {
+function recordProviderTurn(provider, sessionId, turnKey, totals = null) {
   const paths = statePaths();
   if (!turnKey || !fs.existsSync(paths.workProgress)) return;
   const observation = readJson(paths.turnState, {});
-  if (observation.last_turn_key === turnKey) return;
+  const launch = process.env.WEB_KIT_LAUNCH_ID || null;
+  const sameSession = Boolean(sessionId && observation.session_id === sessionId
+    && observation.provider === provider && observation.launch_id === launch);
+  if (sameSession && observation.last_turn_key === turnKey) return;
 
   const active = activeJobForObservation(paths, observation);
   const fingerprint = repositoryFingerprint(paths.project);
@@ -441,6 +463,14 @@ function recordProviderTurn(provider, sessionId, turnKey) {
   const providerAlreadyRecordedCycle = sameJob
     && Number.isFinite(Number(observation.job_ai_cycles))
     && currentCycles > Number(observation.job_ai_cycles);
+  const previous = sameJob && sameSession ? observation.token_baseline : null;
+  // A gap or a delayed callback cannot lower the high water mark. Re-establish
+  // a baseline on the next reliable sample rather than charging for the gap.
+  const monotonic = totals && (!previous || (totals.input >= previous.input && totals.output >= previous.output));
+  const baseline = monotonic ? totals : previous ? { ...previous, gap: true } : null;
+  const usage = monotonic && previous && !previous.gap && !providerAlreadyRecordedCycle
+    ? tokenTotals(totals.input - previous.input, totals.output - previous.output) : null;
+  const record = (kind, evidence = "") => invokeWorkProgress(paths, job, kind, evidence, usage);
   const repositoryChanged = Boolean(previousFingerprint && fingerprint && previousFingerprint !== fingerprint);
   const changedPaths = changedPathsSince(previousPathFingerprints, currentPathFingerprints, repositoryChanged);
   const planningArtifactsOnly = repositoryChanged && changedPaths.length > 0 && changedPaths.every(isPlanningArtifact);
@@ -470,12 +500,12 @@ function recordProviderTurn(provider, sessionId, turnKey) {
           detected_at: new Date().toISOString(),
         };
       } else {
-        recorded = invokeWorkProgress(paths, job, "implementation", `automatic ${provider} safe-turn evidence: previously blocked repository delta now allowed by governance`);
+        recorded = record("implementation", `automatic ${provider} safe-turn evidence: previously blocked repository delta now allowed by governance`);
       }
     } else if (repositoryChanged && !planGateReady(job)) {
       if (status === "PLANNING" && planningArtifactsOnly) {
         attempted = true;
-        recorded = invokeWorkProgress(paths, job, "planning", "");
+        recorded = record("planning");
       } else {
         attempted = true;
         governanceViolation = {
@@ -491,16 +521,16 @@ function recordProviderTurn(provider, sessionId, turnKey) {
     } else if (repositoryChanged) {
       attempted = true;
       if (status === "PLANNING" && planningArtifactsOnly) {
-        recorded = invokeWorkProgress(paths, job, "planning", "");
+        recorded = record("planning");
       } else {
-        recorded = invokeWorkProgress(paths, job, "implementation", `automatic ${provider} safe-turn evidence: repository diff/status changed`);
+        recorded = record("implementation", `automatic ${provider} safe-turn evidence: repository diff/status changed`);
       }
     } else if (status === "PLANNING") {
       attempted = true;
-      recorded = invokeWorkProgress(paths, job, "planning", "");
+      recorded = record("planning");
     } else if (status === "IMPLEMENTING") {
       attempted = true;
-      recorded = invokeWorkProgress(paths, job, "prose", "");
+      recorded = record("prose");
     }
   }
 
@@ -524,6 +554,8 @@ function recordProviderTurn(provider, sessionId, turnKey) {
     provider,
     session_id: sessionId || null,
     last_turn_key: turnKey,
+    launch_id: launch,
+    token_baseline: baseline,
     task_id: refreshed?.task_id || jobId,
     job_ai_cycles: Number(refreshed?.metrics?.ai_cycles || currentCycles),
     repository_fingerprint: shouldPreserveFingerprint ? previousFingerprint : fingerprint,
@@ -594,7 +626,10 @@ function codexNotify() {
     }, complete ? "codex-notify" : null);
   }
   if (complete && publishReviewBoundary("codex", threadId, "codex-agent-turn-complete", process.env, observation)) return;
-  if (!hasTaskReviewActivity()) recordProviderTurn("codex", threadId, hash(JSON.stringify([threadId, inputMessages, lastAssistant])));
+  if (!hasTaskReviewActivity()) {
+    const turn = event["turn-id"] || event.turn_id || [inputMessages, lastAssistant];
+    recordProviderTurn("codex", threadId, hash(JSON.stringify([threadId, turn])), complete ? context?.totals : null);
+  }
 }
 
 function claudeStatusline() {
@@ -615,7 +650,10 @@ function claudeStatusline() {
       model,
     });
   }
-  if (current && !hasTaskReviewActivity()) recordProviderTurn("claude", sessionId, hash(JSON.stringify([sessionId, totalInput, totalOutput, pct, model])));
+  if (current && !hasTaskReviewActivity()) {
+    const totals = tokenTotals(data.context_window?.total_input_tokens, data.context_window?.total_output_tokens);
+    recordProviderTurn("claude", sessionId, hash(JSON.stringify([sessionId, totals, pct, model])), totals);
+  }
   if (!runOriginalClaudeStatusline(raw)) {
     const shown = pct === null ? "--" : Math.round(pct);
     process.stdout.write(`[WK ctx ${shown}%]\n`);

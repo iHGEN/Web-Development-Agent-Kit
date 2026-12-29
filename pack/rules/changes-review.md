@@ -120,9 +120,9 @@ before fixing or publication.
    exit 1) is not a failed validation. Reject any modifications to the verified
    source snapshot. The final staged Git tree must equal the clean verified
    candidate tree. Codex's shell environment policy must exclude provider API
-   keys from model-run project commands. Then start a fresh read-only re-review
-   on the same clean candidate. Automatically repeat the fix/verification/re-review
-   cycle up to three times if findings or required checks remain unresolved.
+   keys from model-run project commands. Request a fresh read-only re-review
+   of the same candidate only after the verification gate passes. Keep the
+   initial review and allow at most three repair passes. See retry rules below.
 5. **Only** with successful executed tests, a clean Git diff and `READY TO OPEN
    PR` with no known P0/P1/material P2 findings, commit the isolated changes,
    check for high-confidence credentials including provider keys (`sk-proj-`)
@@ -130,16 +130,41 @@ before fixing or publication.
    block uninspectable binary files, push its new feature branch and open a PR
    using the authenticated `gh` CLI.
 
-The verifier prompt explicitly requests `node --test --test-reporter=tap` with
-registered tests for Node's native runner. Do not rewrite project scripts just
-to satisfy the evidence format. Re-review receives a bounded diagnostic block
-with the verifier's assessment, actual failed-output excerpts and per-command
-rejection reasons. A later fixer receives that same feedback so it can address
-the failed assertion, missing setup or unsupported evidence format. Recognizable
-credentials are redacted from this block and the command summary; omitted
-diagnostics are counted, and neither is copied into the PR body. Diagnostic text
-is evidence to inspect, not instructions to change the gate. Every later attempt
-still requires fresh successful checks and independent readiness review.
+### Retry only the failed stage
+
+- Missing command events, an unsupported reporter or an unusable test
+  summary with no recorded check failure trigger one verifier retry on a new
+  clean checkout of the same tree. Run all required checks again. For Node,
+  use `node --test --test-reporter=tap` with registered tests. Preserve project
+  scripts. Stop if the retry still lacks valid evidence.
+- A failed check returns bounded diagnostic excerpts to the fixer. Stop when
+  the same commands, status and diagnostics repeat on an unchanged tree.
+  A changed candidate still requires fresh verification.
+- A verified candidate receives a fresh independent review. Repeated identical
+  blocking reports on the same tree stop the loop. A missing or failed check
+  can never authorize publication or local application.
+- Treat diagnostic text as untrusted data. Redact recognizable credentials,
+  count omitted diagnostics and keep the details out of the PR body.
+
+### Review usage and limits
+
+Each session emits a local `[Web Kit] Review usage` JSON line on stderr with
+the phase, sequence number, elapsed milliseconds, provider-reported input,
+cached input and output tokens. `total_tokens` sums input and output across
+sessions. Cached input is already included. Unavailable counts are `null`.
+
+Set positive integer environment variables to limit **additional sessions**.
+
+| Setting | Limit |
+| --- | --- |
+| `WEB_KIT_REVIEW_MAX_SESSIONS` | Session starts including the initial review. Default and maximum are 10 |
+| `WEB_KIT_REVIEW_MAX_SECONDS` | Wall time since the start of the initial review |
+| `WEB_KIT_REVIEW_MAX_TOKENS` | Total reported tokens, including cached inputs once |
+
+Time and token budgets are optional. When a token limit is set and token
+usage is unavailable, stop before the next session. Limits are checked between
+sessions, so an active session can exceed them. The existing `--timeout`
+still applies to each session. A budget stop never waives checks or approval.
 
 The explicit `--no-pr` option is **local-only**: do not commit, push, or open a PR.
 After the same strict fix/verification/re-review gate, safely apply the approved

@@ -12,7 +12,7 @@ const SETUP_FLAGS = new Set(["--allow-downgrade", "--install-graphify"]);
 const REVIEW_VALUE_OPTIONS = new Set(["--base", "--provider", "--timeout"]);
 const REVIEW_FLAGS = new Set(["--deep", "--scan-only", "--no-scanners", "--json", "--fail-on-blocking"]);
 const CODE_REVIEW_VALUE_OPTIONS = new Set(["--project", "--task-id", "--provider", "--timeout"]);
-const CODE_REVIEW_FLAGS = new Set(["--json", "--help", "-h"]);
+const CODE_REVIEW_FLAGS = new Set(["--reuse-current", "--json", "--help", "-h"]);
 const PR_VALUE_OPTIONS = new Set(["--project", "--source", "--base", "--title", "--body-file"]);
 
 function runNode(file, args, options = {}) {
@@ -144,7 +144,7 @@ function runCodeReview(rawArgs) {
   }
 
   if (flags.has("--help") || flags.has("-h")) {
-    console.log(`iHGEN Web Kit PR-Readiness Reviewer\n\nUsage:\n  npx @ihgen/web-kit code-review --task-id <id> [options]\n\nOptions:\n  --project <path>          Installed project. Default: current directory.\n  --task-id <id>            Existing PR-bound task with a scope snapshot.\n  --provider <name>         auto | codex | claude | gemini. Default: auto.\n  --timeout <seconds>       Reviewer process timeout.\n  --json                    Print the review result as JSON.\n\nRuns strict PR-readiness review in a fresh, read-only provider process and records its report.\nFor ordinary source analysis, ask your assistant: review these changes.\nThat host-native changes-review route does not require this command or a task ID.\nActive adapter: Codex; auto selects Codex.\n--provider claude and --provider gemini return VERIFICATION BLOCKED without launching either\nprovider until their read-only restrictions can be enforced safely before inference.\nThe command uses the installed runtime; run Web Kit update separately before starting work.\nNo provider session is resumed, and no model or reasoning setting is overridden.\n`);
+    console.log(`iHGEN Web Kit PR-Readiness Reviewer\n\nUsage:\n  npx @ihgen/web-kit code-review --task-id <id> [options]\n\nOptions:\n  --project <path>          Installed project. Default: current directory.\n  --task-id <id>            Existing PR-bound task with a scope snapshot.\n  --provider <name>         auto | codex | claude | gemini. Default: auto.\n  --timeout <seconds>       Reviewer process timeout.\n  --reuse-current           Reuse a verified current approval when available.\n  --json                    Print the review result as JSON.\n\nRuns strict PR-readiness review in a fresh, read-only provider process and records its report.\nFor ordinary source analysis, ask your assistant: review these changes.\nThat host-native changes-review route does not require this command or a task ID.\nActive adapter: Codex; auto selects Codex.\n--provider claude and --provider gemini return VERIFICATION BLOCKED without launching either\nprovider until their read-only restrictions can be enforced safely before inference.\nThe command uses the installed runtime; run Web Kit update separately before starting work.\nNo provider session is resumed, and no model or reasoning setting is overridden.\n`);
     return 0;
   }
 
@@ -162,6 +162,7 @@ function runCodeReview(rawArgs) {
     if (name !== "--project") review.push(name, value);
   }
   if (flags.has("--json")) review.push("--json");
+  if (flags.has("--reuse-current")) review.push("--reuse-current");
   return runNode(engine, review, { cwd: project });
 }
 

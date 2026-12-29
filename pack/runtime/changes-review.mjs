@@ -84,7 +84,45 @@ function trustedProgram(project, env, program, overrideKey) {
   throw new Error(`No trusted ${program === "codex" ? "Codex CLI" : program} executable was found outside the project and Web Kit shims.`);
 }
 
-async function codexSession(executable, project, prompt, sandbox, phase, timeoutSeconds = DEFAULT_TIMEOUT_SECONDS) {
+function reviewLimit(name, fallback = Infinity) {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+    throw new Error(`${name} must be a positive integer.`);
+  }
+  return Number(raw);
+}
+
+// Check budgets at session boundaries. Never interrupt a valid check to
+// manufacture savings, and never interpret missing token telemetry as zero.
+function meteredSessions(timeoutSeconds) {
+  const maxSessions = Math.min(10, reviewLimit("WEB_KIT_REVIEW_MAX_SESSIONS", 10));
+  const maxSeconds = reviewLimit("WEB_KIT_REVIEW_MAX_SECONDS");
+  const maxTokens = reviewLimit("WEB_KIT_REVIEW_MAX_TOKENS");
+  const started = performance.now();
+  let sessions = 0, totalTokens = 0;
+  return async (executable, cwd, prompt, sandbox, phase) => {
+    const begin = performance.now();
+    const reason = sessions >= maxSessions ? "session limit"
+      : begin - started >= maxSeconds * 1000 ? "time limit"
+        : totalTokens === null && Number.isFinite(maxTokens) ? "token usage unavailable"
+          : totalTokens !== null && totalTokens >= maxTokens ? "token limit" : null;
+    if (reason) throw new Error(`Review budget stopped before ${phase}: ${reason}. No PR was opened.`);
+    const metrics = { phase, session: ++sessions, input_tokens: null, cached_input_tokens: null, output_tokens: null };
+    try {
+      return await codexSession(executable, cwd, prompt, sandbox, phase, timeoutSeconds, metrics);
+    } finally {
+      if (totalTokens !== null && metrics.input_tokens !== null && metrics.output_tokens !== null) {
+        totalTokens += metrics.input_tokens + metrics.output_tokens;
+      } else totalTokens = null;
+      metrics.elapsed_ms = Math.round(performance.now() - begin);
+      metrics.total_tokens = totalTokens;
+      process.stderr.write(`[Web Kit] Review usage ${JSON.stringify(metrics)}\n`);
+    }
+  };
+}
+
+async function codexSession(executable, project, prompt, sandbox, phase, timeoutSeconds, metrics) {
   const phasePrompt = [
     `Assigned Web Kit worker phase: ${phase}. The parent changes-review.mjs/@autofix workflow has already launched this fresh independent session.`,
     "Perform only this assigned phase. The original request below supplies task intent; its @autofix tag does not ask this worker to launch the workflow again. Do not start another changes-review, code-review, task-handoff review, supervisor transition, or task-registration workflow for this assignment. The parent owns the subsequent fix/verification/re-review phases and the gated PR step. Do not modify or complete another tracked implementation job. Preserve project safety, scope and source-integrity requirements.",
@@ -170,6 +208,14 @@ async function codexSession(executable, project, prompt, sandbox, phase, timeout
         output: String(event.item.aggregated_output || event.item.output || "").slice(-256 * 1024) });
     }
     if (event.type === "turn.completed") {
+      // Codex counts cached input inside input_tokens. Track it separately,
+      // without adding it to total consumption a second time.
+      for (const field of ["input_tokens", "cached_input_tokens", "output_tokens"]) {
+        const count = event.usage?.[field];
+        const prior = completed ? metrics[field] : 0;
+        metrics[field] = Number.isSafeInteger(count) && count >= 0 && prior !== null
+          && Number.isSafeInteger(count + prior) ? prior + count : null;
+      }
       completed = true;
       // Some Codex versions stay alive after their final completed turn.
       // Once the report has been delivered, allow cleanup briefly then exit.
@@ -267,7 +313,7 @@ async function review(argv) {
   }
   const codex = trustedProgram(project, process.env, "codex", "WEB_KIT_STANDALONE_CODEX_BIN");
   const timeoutSeconds = Number(args["--timeout"] || DEFAULT_TIMEOUT_SECONDS);
-  const session = (executable, cwd, prompt, sandbox, phase) => codexSession(executable, cwd, prompt, sandbox, phase, timeoutSeconds);
+  const session = meteredSessions(timeoutSeconds);
   const initial = await session(codex, project, strictReviewPrompt(request, selection, changes.paths), "read-only", "review");
   process.stdout.write(initial.report + "\n");
   if (args["--auto-fix"]) {

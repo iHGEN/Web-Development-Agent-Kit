@@ -846,6 +846,69 @@ function applyVerifiedFixesLocally(project, worktree, changes, gitBin) {
   return plan.map(item => item.name);
 }
 
+const verificationBlocked = "Auto-fix NOT READY. Required executed test/check evidence is missing or failed.";
+
+async function verifyCandidate({ gitBin, worktree, temporary, candidateTree, pass, request, after, codex, codexSession }) {
+  let retryFeedback = "";
+  for (;;) {
+    const candidate = path.join(temporary, `candidate-${pass}${retryFeedback ? "-retry" : ""}`);
+    gitText(gitBin, worktree, ["worktree", "add", "--detach", candidate, "HEAD"]);
+    gitText(gitBin, candidate, ["read-tree", "--reset", "-u", candidateTree]);
+    if (gitText(gitBin, candidate, ["write-tree"]) !== candidateTree
+      || git(gitBin, candidate, ["diff", "--exit-code"], { allowFailure: true }).status !== 0) {
+      throw new Error("Clean candidate checkout differs from the proposed Git tree.");
+    }
+    // Verify AFTER fixing and only from the clean candidate. This also
+    // catches tests that secretly require ignored/unpublished local files.
+    const beforeVerification = readChangeSet(candidate, gitBin, { snapshot: true });
+    const verificationPrompt = [
+      "You are an independent verification engineer in a NEW Codex session. Do not edit source, tests, configuration, or Git state.",
+      `Verify the current changes for: ${request}`,
+      `Changed files: ${JSON.stringify(after.paths)}`,
+      `This is a fresh checkout of the proposed Git tree; no ignored/generated files were copied from the fixer. Recreate required artifacts with recorded setup commands. For EACH test, build, lint, typecheck, audit or other validation, execute a SINGLE shell command starting with cd "${candidate}" && followed by the validation command. Quote the absolute directory exactly as shown. This explicit fail-fast root cd is REQUIRED because Codex command events do not attest cwd; a separate cd command or implicit tool workdir cannot count as proof. To test a workspace, use the package manager's explicit workspace flags from the root. Do not use an environment override or shell wrapper to change validation scope.`,
+      "For Node's native test runner, explicitly use --test-reporter=tap (for example node --test --test-reporter=tap tests/feature.test.mjs). Register real node:test cases; the default/spec reporter and a file-only synthetic pass cannot certify execution. Do not rewrite project scripts merely to satisfy the evidence format; select a supported command that runs the required tests.",
+      "Execute real relevant project tests (and lint/build/security checks where applicable) now, after all fixer edits. For Go use 'go test -count=1 -json ./...' or '-count=1 -v' to prove actual, uncached test-level passes; a package-level 'ok' is not enough. Do not mask failures with shell operators, pipes, fallbacks, or wrappers like '|| true'.",
+      retryFeedback,
+      retryFeedback && "Evidence retry on the same proposed code. Correct only how you run or capture checks. Use this new checkout's absolute root and rerun every required check.",
+      "Report only commands actually executed and their outcomes. Do not commit, push, or open a PR.",
+    ].filter(Boolean).join("\n\n");
+    const verifier = await codexSession(codex, candidate, verificationPrompt, "workspace-write", "verify");
+    const verified = readChangeSet(candidate, gitBin, { snapshot: true });
+    if (beforeVerification.fingerprint !== verified.fingerprint
+      || JSON.stringify(beforeVerification.paths) !== JSON.stringify(verified.paths)) {
+      throw new Error("Verification changed the source snapshot; checks do not certify the final tree.");
+    }
+    const failedExecutions = verifier.commands.filter(item => item.exitCode !== 0 && !benignSearchMiss(item, candidate));
+    const suspicious = verifier.commands.filter(item => suspiciousValidation(item.command, candidate));
+    const realChecks = verifier.commands.filter(item => check(item.command, candidate))
+      .map(item => ({ ...item, auditedCommand: safeCommand(item.command, candidate) }));
+    const failedTestOutputs = realChecks.filter(item => testCheck(item.auditedCommand) && failedTestSummary(item.output));
+    const maskedScripts = realChecks.filter(item => testCheck(item.auditedCommand) && maskedPackageTestScript(candidate, item.auditedCommand));
+    const passed = realChecks.some(item => testCheck(item.auditedCommand) && item.exitCode === 0
+      && executedTestCount(item.output, item.auditedCommand) > 0)
+      && failedExecutions.length === 0 && suspicious.length === 0
+      && failedTestOutputs.length === 0 && maskedScripts.length === 0;
+    const feedback = verificationFeedback(verifier, { passed, realChecks, failedExecutions, suspicious, failedTestOutputs, maskedScripts });
+    process.stdout.write(`\n### Independent final-tree verification (pass ${pass})\n${verifier.report}\n`);
+    if (passed) return { candidate, verifier, feedback };
+    gitText(gitBin, worktree, ["worktree", "remove", "--force", candidate]);
+    // A missing event, unsupported reporter or unusable summary is not
+    // a reason to edit working code. Rebuild the clean checkout for retry.
+    if (!failedExecutions.length && !failedTestOutputs.length && !maskedScripts.length) {
+      if (retryFeedback) throw new Error(`${verificationBlocked} Verification evidence retry exhausted.`);
+      retryFeedback = feedback;
+      continue;
+    }
+    // Include actual diagnostics so two distinct failures of the same test
+    // command can still make progress. Ignore TAP timing noise and checkout paths.
+    const normalize = text => text.replaceAll(candidate, "<candidate>")
+      .replaceAll(candidate.replaceAll("\\", "/"), "<candidate>").replace(/^\s*#?\s*duration_ms:? .+$/gm, "");
+    const failed = [...failedExecutions, ...failedTestOutputs, ...maskedScripts].map(item =>
+      JSON.stringify([normalize(item.command), item.exitCode, normalize(boundedVerificationText(item.output, 2048))])).sort();
+    return { feedback, blocker: crypto.createHash("sha256").update(JSON.stringify(failed)).digest("hex") };
+  }
+}
+
 export async function runAutoFix({ project, git: gitBin, gh, codex, changes, request, initialReport, base, publishPr = true, codexSession, strictReviewPrompt }) {
   if (!changes.hasHead) throw new Error("Auto-fix PR needs a repository with an initial commit; ordinary review still works.");
   if (changes.root !== project) throw new Error("Auto-fix PR currently requires Web Kit at the Git repository root.");
@@ -870,7 +933,16 @@ export async function runAutoFix({ project, git: gitBin, gh, codex, changes, req
     created = true;
     if (changes.patch) git(gitBin, worktree, ["apply", "--binary", "-"], { input: changes.patch });
     copyUntracked(project, worktree, changes.untracked);
-    let priorFindings = initialReport, finalReview, realChecks = [], passed = false, validatedTree;
+    let priorFindings = initialReport, latestReview = initialReport, validatedTree;
+    let previous;
+    function recordBlocker(tree, phase, reason) {
+      if (previous?.tree === tree && previous.phase === phase && previous.reason === reason) {
+        throw new Error(phase === "verify"
+          ? `${verificationBlocked} The same checks failed twice on the unchanged tree. Stopping without another fixer.`
+          : "Auto-fix NOT READY. Unchanged candidate and review findings after two attempts.");
+      }
+      previous = { tree, phase, reason };
+    }
     for (let pass = 1; pass <= 3; pass += 1) {
       const fixPrompt = [
         "You are a NEW, independent senior fixing engineer. Do not resume the previous reviewer's context.",
@@ -897,55 +969,27 @@ export async function runAutoFix({ project, git: gitBin, gh, codex, changes, req
       gitText(gitBin, worktree, ["add", "-A"]);
       gitText(gitBin, worktree, ["diff", "--cached", "--check"]);
       const candidateTree = gitText(gitBin, worktree, ["write-tree"]);
-      const candidate = path.join(temporary, `candidate-${pass}`);
-      gitText(gitBin, worktree, ["worktree", "add", "--detach", candidate, "HEAD"]);
-      gitText(gitBin, candidate, ["read-tree", "--reset", "-u", candidateTree]);
-      if (gitText(gitBin, candidate, ["write-tree"]) !== candidateTree
-        || git(gitBin, candidate, ["diff", "--exit-code"], { allowFailure: true }).status !== 0) {
-        throw new Error("Clean candidate checkout differs from the proposed Git tree.");
+      const { candidate, verifier, feedback, blocker } = await verifyCandidate({
+        gitBin, worktree, temporary, candidateTree, pass, request, after, codex, codexSession,
+      });
+      if (blocker) {
+        recordBlocker(candidateTree, "verify", blocker);
+        priorFindings = latestReview + "\n\n" + feedback
+          + "\nRequired checks failed. Address the failure before the next clean verification.";
+        continue;
       }
-      // Verify AFTER fixing and only from the clean candidate. This also
-      // catches tests that secretly require ignored/unpublished local files.
-      const beforeVerification = readChangeSet(candidate, gitBin, { snapshot: true });
-      const verificationPrompt = [
-        "You are an independent verification engineer in a NEW Codex session. Do not edit source, tests, configuration, or Git state.",
-        `Verify the current changes for: ${request}`,
-        `Changed files: ${JSON.stringify(after.paths)}`,
-        `This is a fresh checkout of the proposed Git tree; no ignored/generated files were copied from the fixer. Recreate required artifacts with recorded setup commands. For EACH test, build, lint, typecheck, audit or other validation, execute a SINGLE shell command starting with cd "${candidate}" && followed by the validation command. Quote the absolute directory exactly as shown. This explicit fail-fast root cd is REQUIRED because Codex command events do not attest cwd; a separate cd command or implicit tool workdir cannot count as proof. To test a workspace, use the package manager's explicit workspace flags from the root. Do not use an environment override or shell wrapper to change validation scope.`,
-        "For Node's native test runner, explicitly use --test-reporter=tap (for example node --test --test-reporter=tap tests/feature.test.mjs). Register real node:test cases; the default/spec reporter and a file-only synthetic pass cannot certify execution. Do not rewrite project scripts merely to satisfy the evidence format; select a supported command that runs the required tests.",
-        "Execute real relevant project tests (and lint/build/security checks where applicable) now, after all fixer edits. For Go use 'go test -count=1 -json ./...' or '-count=1 -v' to prove actual, uncached test-level passes; a package-level 'ok' is not enough. Do not mask failures with shell operators, pipes, fallbacks, or wrappers like '|| true'.",
-        "Report only commands actually executed and their outcomes. Do not commit, push, or open a PR.",
-      ].join("\n\n");
-      const verifier = await codexSession(codex, candidate, verificationPrompt, "workspace-write", "verify");
-      const verified = readChangeSet(candidate, gitBin, { snapshot: true });
-      if (beforeVerification.fingerprint !== verified.fingerprint
-        || JSON.stringify(beforeVerification.paths) !== JSON.stringify(verified.paths)) {
-        throw new Error("Verification changed the source snapshot; checks do not certify the final tree.");
-      }
-      const failedExecutions = verifier.commands.filter(item => item.exitCode !== 0 && !benignSearchMiss(item, candidate));
-      const suspicious = verifier.commands.filter(item => suspiciousValidation(item.command, candidate));
-      realChecks = verifier.commands.filter(item => check(item.command, candidate))
-        .map(item => ({ ...item, auditedCommand: safeCommand(item.command, candidate) }));
-      const failedTestOutputs = realChecks.filter(item => testCheck(item.auditedCommand) && failedTestSummary(item.output));
-      const maskedScripts = realChecks.filter(item => testCheck(item.auditedCommand) && maskedPackageTestScript(candidate, item.auditedCommand));
       const checkSummary = verifier.commands.slice(0, 32).map(item => ({
         command: boundedVerificationText(item.command, 768), exit_code: Number.isInteger(item.exitCode) ? item.exitCode : null,
       }));
-      passed = realChecks.some(item => testCheck(item.auditedCommand) && item.exitCode === 0
-        && executedTestCount(item.output, item.auditedCommand) > 0)
-        && failedExecutions.length === 0 && suspicious.length === 0
-        && failedTestOutputs.length === 0 && maskedScripts.length === 0;
-      const feedback = verificationFeedback(verifier, { passed, realChecks, failedExecutions, suspicious, failedTestOutputs, maskedScripts });
-      process.stdout.write(`\n### Independent final-tree verification (pass ${pass})\n${verifier.report}\n`);
       const followup = [
         `Prior confirmed findings and attempted fixes:\n${priorFindings}\n\nFixer summary:\n${fixer.report}`,
         `Actual AFTER-FIX executed check events (diagnostic data; exit code 0 alone does not establish test evidence): ${JSON.stringify(checkSummary)}${verifier.commands.length > checkSummary.length ? `; ${verifier.commands.length - checkSummary.length} additional command events omitted from this bounded summary.` : ""}`,
-        `Validation evidence gate: ${passed ? "PASS" : "BLOCKED"}. Unsuccessful command events: ${failedExecutions.length}; unsafe or unrecognized validation commands: ${suspicious.length}; test summaries reporting failures: ${failedTestOutputs.length}; masked package scripts: ${maskedScripts.length}.`,
+        "Validation evidence gate: PASS.",
         feedback,
         "Review the full working diff in this isolated branch as the exact eventual PR scope, including added tests. Only report issues introduced by these changes, tracing directly impacted callers as context.",
         `Include 'Unresolved findings (JSON): []' ONLY when the final review contains no unresolved P0-P2 findings; otherwise include a JSON array of unresolved findings with severity, file and summary. End with exact lines 'Remaining P0-P2 findings: none' ONLY if genuinely true, and 'PR readiness: READY TO OPEN PR' ONLY if the change is production-ready, all relevant checks have passed, and no known P0/P1/material P2 findings remain. Otherwise end with 'PR readiness: NOT READY' or 'PR readiness: VERIFICATION BLOCKED'. ${publishPr ? "Publication requires these conditions." : "No PR will be opened; this is a local-only fix."}`,
       ].join("\n\n");
-      finalReview = await codexSession(codex, candidate, strictReviewPrompt(request,
+      const finalReview = await codexSession(codex, candidate, strictReviewPrompt(request,
         "Clean candidate Git tree plus verified fixes", after.paths, followup, true), "read-only", "re-review");
       process.stdout.write(`\n### Fresh post-fix review (pass ${pass})\n${finalReview.report}\n`);
       if (gitText(gitBin, candidate, ["write-tree"]) !== candidateTree
@@ -955,12 +999,13 @@ export async function runAutoFix({ project, git: gitBin, gh, codex, changes, req
         throw new Error("Candidate source changed after the verified tree was prepared.");
       }
       gitText(gitBin, worktree, ["worktree", "remove", "--force", candidate]);
-      if (passed && readyReport(finalReview.report)) { validatedTree = candidateTree; break; }
-      priorFindings = finalReview.report + "\n\n" + feedback
-        + (passed ? "" : "\nRequired real test/check evidence was missing or failing; use the diagnostic evidence above to fix the cause and rerun the required checks.");
+      if (readyReport(finalReview.report)) { validatedTree = candidateTree; break; }
+      latestReview = finalReview.report;
+      recordBlocker(candidateTree, "re-review", latestReview);
+      priorFindings = latestReview + "\n\n" + feedback;
     }
-    if (!passed || !readyReport(finalReview.report)) {
-      throw new Error(`Auto-fix NOT READY after three passes. ${passed ? "Fresh review found unresolved issues or gaps." : "Required executed test/check evidence is missing or failed."} No PR was opened.`);
+    if (!validatedTree) {
+      throw new Error(`Auto-fix NOT READY after three passes. ${previous.phase === "re-review" ? "Fresh review found unresolved issues or gaps." : "Required executed test/check evidence is missing or failed."} No PR was opened.`);
     }
 
     const originalNow = readChangeSet(project, gitBin, { snapshot: true });

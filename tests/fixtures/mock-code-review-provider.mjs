@@ -344,6 +344,9 @@ else {
 }
 const context = JSON.parse(fs.readFileSync(contextFile, "utf8"));
 assert(context.original_intent && context.snapshot && context.report_schema, "Incomplete review context.");
+assert.equal(context.snapshot.publication_state, undefined, "Per-file publication hashes belong in the stored receipt.");
+assert.equal(context.snapshot.prior_findings, undefined, "Do not send findings twice to the reviewer.");
+assert(Array.isArray(context.previous_findings), "The reviewer must still receive every previous finding.");
 const repositoryPath = file => [context.snapshot.project_prefix, file].filter(Boolean).join("/");
 assert.deepEqual(context.specification, context.snapshot.specification, "Review context must preserve the registered specification identity and digests.");
 if (context.specification?.file) assert(fs.readFileSync(path.join(context.snapshot.repository_root || project, context.specification.file), "utf8").trim(), "The reviewer must read the registered specification, including ignored plan files.");
@@ -430,3 +433,8 @@ if (mode === "stage") {
 const message = mode === "malformed" ? "{not-valid-json" : JSON.stringify(output);
 if (provider === "codex") { legacyNotification(); console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: message } })); }
 else console.log(JSON.stringify({ result: message }));
+if (provider === "codex" && mode === "report-usage") {
+  console.log(JSON.stringify({ type: "turn.completed", usage: {
+    input_tokens: 123, cached_input_tokens: 52, output_tokens: 27, unrelated_field: "discard"
+  } }));
+}

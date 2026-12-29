@@ -30,13 +30,16 @@ const git = (...args) => {
 const work = (...args) => invoke(process.execPath, [progress, ...args, "--project", project]);
 const workFails = (...args) => invoke(process.execPath, [progress, ...args, "--project", project], 1);
 const scope = (...args) => invoke(process.execPath, [guard, ...args, "--project", project]);
-function review(taskId, expected = 0) {
-  const result = invoke(process.execPath, [runner, "--project", project, "--task-id", taskId, "--provider", "codex", "--json"], expected);
+function review(taskId, expected = 0, ...flags) {
+  const result = invoke(process.execPath, [runner, "--project", project, "--task-id", taskId, "--provider", "codex", "--json", ...flags], expected);
   return expected === 0 ? result : JSON.parse(result.stdout);
 }
 function verify(taskId) {
-  assert.equal(work("check-run", "--task-id", taskId, "--script", "test").status, "PASS");
-  work("requirement-verify", "--task-id", taskId, "--id", "REQ-001", "--result", "PASS", "--check-script", "test", "--evidence", "Actual unit test imported enabled and asserted that it is true.");
+  const result = work("check-run", "--task-id", taskId, "--script", "test", "--compact");
+  assert.equal(result.status, "PASS");
+  assert.equal(result.output_tail, undefined);
+  assert.equal(work("requirement-verify", "--task-id", taskId, "--id", "REQ-001", "--result", "PASS", "--check-script", "test",
+    "--evidence", "Actual unit test imported enabled and asserted that it is true.", "--compact").recorded, true);
 }
 function write(rel, content) {
   const full = path.join(project, rel);
@@ -80,11 +83,18 @@ try {
   work("start", "--task-id", task, "--classification", "SMALL", "--pr-bound");
   scope("start", "--task-id", task, "--base", "main", "--intent", "Enable feature",
     "--allow", "src/feature.js", "--allow", "docs/feature.md");
-  work("requirement-add", "--task-id", task, "--id", "REQ-001", "--description", "Enable the feature", "--acceptance", "The feature module exports enabled=true to its existing consumer.");
-  work("check-require", "--task-id", task, "--script", "test");
+  const registration = work("requirement-add", "--task-id", task, "--id", "REQ-001", "--description", "Enable the feature",
+    "--acceptance", "The feature module exports enabled=true to its existing consumer.", "--compact");
+  assert.deepEqual(registration, { task_id: task, command: "requirement-add", recorded: true });
+  assert.equal(work("check-require", "--task-id", task, "--script", "test", "--compact").recorded, true);
+  assert.equal(work("report", "--task-id", task, "--compact").engineering_quality.gate, "BLOCKED",
+    "A compact acknowledgement cannot grant approval or bypass the full gate");
   write("src/feature.js", "export const enabled = true;\n");
   work("update", "--task-id", task, "--status", "IMPLEMENTING", "--agent", "implementer");
-  assert.equal(scope("check", "--task-id", task).verdict, "PASS");
+  const compact = scope("check", "--task-id", task, "--compact");
+  assert.equal(compact.verdict, "PASS");
+  assert.equal(compact.change_digest, scope("check", "--task-id", task).change_digest);
+  assert.equal(compact.publication_state, undefined);
   workFails("update", "--task-id", task, "--status", "DONE", "--final-validation", "PASS");
   workFails("quality-review", "--task-id", task, "--reviewer", "implementer",
     "--result", "PASS", "--evidence", "Self approval must fail");
@@ -98,7 +108,17 @@ try {
   assert.equal(review(task, 4).verdict, "VERIFICATION BLOCKED");
   workFails("update", "--task-id", task, "--status", "DONE", "--final-validation", "PASS");
   verify(task);
-  assert.equal(review(task).verdict, "READY TO OPEN PR");
+  fixtureEnv.WEB_KIT_TEST_CODE_REVIEW_MODE = "report-usage";
+  const approved = review(task, 0, "--reuse-current");
+  delete fixtureEnv.WEB_KIT_TEST_CODE_REVIEW_MODE;
+  assert.deepEqual(job(task).quality.code_review.provenance.usage,
+    { input_tokens: 123, cached_input_tokens: 52, output_tokens: 27 }, "Only measured usage fields are retained.");
+  assert.equal(approved.verdict, "READY TO OPEN PR");
+  assert(!approved.reused, "A prior blocked review must launch a fresh reviewer.");
+  const reused = review(task, 0, "--reuse-current");
+  assert.equal(reused.reused, true);
+  assert.equal(reused.run_id, approved.run_id);
+  assert.equal(reused.report_path, approved.report_path);
   const reviewed = job(task).quality.code_review.change_digest;
   assert.match(reviewed, /^[a-f0-9]{64}$/);
 
@@ -106,11 +126,14 @@ try {
   // binding must still invalidate review if an allowed .md file changes afterward.
   write("docs/feature.md", "# Updated instructions after review\n");
   assert.notEqual(scope("check", "--task-id", task).change_digest, reviewed);
+  const staleReview = review(task, 4, "--reuse-current");
+  assert(!staleReview.reused && staleReview.run_id !== approved.run_id, "Changed docs cannot reuse the earlier PASS.");
   workFails("update", "--task-id", task, "--status", "DONE", "--final-validation", "PASS");
 
   // Unrelated changes block a fresh PASS review as well as DONE.
   write("src/unrelated.js", "export const unrelated = true;\n");
-  assert.equal(invoke(process.execPath, [guard, "check", "--task-id", task, "--project", project], 1).status, 1);
+  const drift = invoke(process.execPath, [guard, "check", "--task-id", task, "--project", project, "--compact"], 1);
+  assert.deepEqual(JSON.parse(drift.stdout).unexpected_paths, ["src/unrelated.js"], "Compact failures must preserve diagnostics");
   workFails("quality-review", "--task-id", task, "--reviewer", "code-reviewer",
     "--result", "PASS", "--evidence", "Unrelated change should block approval");
   assert.equal(review(task, 4).verdict, "VERIFICATION BLOCKED");
@@ -130,7 +153,11 @@ try {
     "Publishing unchanged reviewed content must preserve validated review freshness");
   // Capture a review of the published feature, so a later commit reverting its
   // HEAD content cannot hide behind identical restored working-tree bytes.
-  assert.equal(review(task).verdict, "READY TO OPEN PR");
+  const lastRun = job(task).quality.review_attempt.run_id;
+  const fresh = review(task);
+  assert.equal(fresh.verdict, "READY TO OPEN PR");
+  assert.equal(job(task).quality.code_review.provenance.usage, undefined, "Missing telemetry cannot mean zero usage.");
+  assert.notEqual(fresh.run_id, lastRun, "Omitting --reuse-current always starts an independent reviewer.");
   work("update", "--task-id", task, "--status", "DONE", "--final-validation", "PASS");
   assert.equal(job(task).status, "DONE");
   const report = work("report", "--task-id", task);

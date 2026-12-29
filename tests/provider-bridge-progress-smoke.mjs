@@ -122,6 +122,48 @@ assert(job.metrics.implementation_cycles === 3, "Web-Kit state files were miscla
 other = readJson(otherJobFile);
 assert(other.metrics.ai_cycles === 0, "unrelated active job received cycles from the pinned provider session");
 
+// Real rollout format, simulated counters. Do not charge the first cumulative
+// sample, cached input twice, context size or the latest request's input.
+const usageEnv = { ...codexEnv, CODEX_HOME: path.join(project, ".agent-core/state/test-codex-home") };
+const sessionsDir = path.join(usageEnv.CODEX_HOME, "sessions");
+fs.mkdirSync(sessionsDir, { recursive: true });
+function usageTurn(turn, input, output, session = "bridge-smoke-thread", fileId = session) {
+  const info = { model_context_window: 100000, last_token_usage: { input_tokens: 22222 },
+    total_token_usage: { input_tokens: input, cached_input_tokens: 100, output_tokens: output } };
+  fs.writeFileSync(path.join(sessionsDir, "rollout-" + fileId + ".jsonl"),
+    JSON.stringify({ type: "event_msg", payload: { type: "token_count", info } }) + "\n");
+  run(process.execPath, [bridge, "codex-notify", JSON.stringify({
+    type: "agent-turn-complete", "turn-id": turn, "thread-id": session, "last-assistant-message": "fixed"
+  })], { cwd: project, env: usageEnv });
+}
+function expectTokens(file, input, output) {
+  const m = readJson(file).metrics;
+  assert(m.reported_input_tokens === input && m.reported_output_tokens === output,
+    `Expected ${input}/${output} tokens, saw ${m.reported_input_tokens}/${m.reported_output_tokens}`);
+}
+usageTurn("t1", 5000, 100);
+expectTokens(jobFile, 0, 0);
+usageTurn("t2", 5200, 115);
+usageTurn("t2", 5200, 115);
+expectTokens(jobFile, 200, 15);
+run(process.execPath, [progress, "cycle", "--project", project, "--task-id", "TASK-BRIDGE",
+  "--kind", "prose", "--input-tokens", "4", "--output-tokens", "1"], { cwd: project });
+usageTurn("t3", 5204, 116);
+expectTokens(jobFile, 204, 16);
+usageTurn("t4", 250, 20); // delayed sample must not lower the baseline
+usageTurn("t5", 5250, 120);
+usageTurn("t6", 5400, undefined);
+usageTurn("t7", 5500, 150);
+expectTokens(jobFile, 204, 16);
+usageTurn("t8", 5510, 153);
+expectTokens(jobFile, 214, 19);
+usageTurn("t9", 9000, 300, "next-session");
+usageTurn("t10", 9010, 308, "next-session");
+expectTokens(jobFile, 224, 27);
+usageTurn("t11", 10000, 400, "other-session", "unrelated");
+usageTurn("t12", 10100, 500, "other-session", "unrelated");
+expectTokens(jobFile, 224, 27);
+
 // Claude status-line bridge follows the same automatic implementation/prose behavior.
 run(process.execPath, [
   progress, "start", "--task-id", "TASK-CLAUDE", "--classification", "SMALL",
@@ -167,6 +209,12 @@ claudeStatus(3000, 300, 15);
 claudeStatus(4000, 400, 20);
 claudeJob = readJson(claudeJobFile);
 assert(claudeJob.metrics.prose_only_cycles === 2, "Claude stalled turns did not feed the anti-slop guard");
+expectTokens(claudeJobFile, 3000, 300);
+claudeStatus(null, 500, 24);
+claudeStatus(6000, 600, 25);
+expectTokens(claudeJobFile, 3000, 300);
+claudeStatus(6050, 610, 26);
+expectTokens(claudeJobFile, 3050, 310);
 
 // Recognized planning-artifact churn remains planning and never earns implementation credit.
 run(process.execPath, [
@@ -367,6 +415,7 @@ for (const provider of ["codex", "claude"]) {
   const currentSession = provider + "-guarded-current";
   guardedCallback(provider, currentEnv, 10, currentSession, "Account for the source delta under the current launch.");
   assert(readJson(guardedJob).metrics.implementation_cycles === 1, provider + ": current launch lost legitimate automatic progress");
+  expectTokens(guardedJob, 0, 0);
   const implementationState = snapshot([guardedJob, turnFile]);
 
   const reviewId = "changes-review-" + randomUUID();

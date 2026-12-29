@@ -324,4 +324,9 @@ if (phase === "fix") {
   }
   emit({ type: "item.completed", item: { type: "agent_message", text: "# Changes review\nScope: current staged, unstaged and relevant untracked code.\nFindings: P1 verified issue in src/feature.js.\nSecurity checks: input validation.\nCoverage: direct callers.\nChecks: NOT RUN\nGaps: no live tests in read-only mode.\nRemaining P0-P2 findings: P1 input validation.\nPR readiness: NOT ASSESSED" } });
 }
-emit({ type: "turn.completed" });
+if (process.env.WEB_KIT_REVIEW_TEST_MODE === "slow-review" && phase === "review") {
+  await new Promise(resolve => setTimeout(resolve, 1050));
+}
+const usage = process.env.WEB_KIT_REVIEW_TEST_MODE === "usage"
+  ? { input_tokens: 100, cached_input_tokens: 60, output_tokens: 12 } : undefined;
+emit({ type: "turn.completed", usage });

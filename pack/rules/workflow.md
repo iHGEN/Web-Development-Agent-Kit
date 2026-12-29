@@ -180,6 +180,12 @@ SMALL/ordinary MEDIUM work, standalone review/autofix, or explicit PR creation
 through a Spec Kit prerequisite. An unavailable optional provider leaves the
 normal formal-planning route available; preserve any already authored artifacts.
 
+### Execute complex fixes in order
+
+For multiple independently testable outcomes use [incremental.md](incremental.md). Keep one task ID and reuse the current worker. Register ordered chunks during planning, read the relevant installed skills from the current packet, implement one outcome, run `chunk-verify` and continue directly with its next packet. After a restart, `chunk-next` recomputes freshness. Use one integrated validation and independent final review where required. Never run a full PR workflow per chunk.
+
+Use `--compact` on progress commands and scope checks. For a single low-risk SMALL npm check, `prepare-small` combines requirement registration, check declaration and entry into implementation. Preserve the scope fence.
+
 ## Phase 3 — Agent routing
 
 **Owner:** Captain + Context Router
@@ -312,10 +318,10 @@ Helper reuse, variable naming, normal local refactoring, ordinary test adjustmen
 
 ## Phase 8 — Graph Refresh Gate
 
-When a ready Graphify graph exists and a completed code-changing chunk materially changes repository relationships, refresh once after the chunk before downstream work relies on Graphify:
+Verified source chunks automatically check the fingerprint of an available, writable graph. Direct checks use scoped or declared files. Follow the returned action. Before downstream relationship queries verify freshness again when needed:
 
 ```bash
-node .agent-core/rules/graphify-refresh.mjs --project . --task-id <task-id>
+node .agent-core/rules/graphify-refresh.mjs --state-only --project . --task-id <task-id>
 ```
 
 Do not refresh after every individual file write. Failure/unavailability falls back to standard navigation and must not block implementation.
@@ -332,7 +338,7 @@ Update test/build evidence with `work-progress.mjs update`.
 
 Only invoke specialist reviewers relevant to the changed surface. Code Simplifier, performance, accessibility, API-contract, DevSecOps, SRE, etc. are targeted capabilities, not mandatory universal stages. For formal tasks, execute declared npm checks when available, verify individual requirements, and record an independent quality-review with current source evidence.
 
-**For tracked PR-bound work outside the standalone route:** use the **existing** independent Code Reviewer for every task size through `node .agent-core/bin/code-review.mjs --task-id <id>`. The Captain launches a fresh read-only provider process with the original requirements, full eventual diff, scope and check evidence. The reviewer actively probes normal behavior, realistic failures and affected integrations, and supports each finding with evidence. No finding quota applies.
+**For tracked PR-bound work outside the standalone route:** use the **existing** independent Code Reviewer for every task size through `node .agent-core/bin/code-review.mjs --task-id <id> --reuse-current`. Omit the reuse flag for explicitly fresh reviews. If no fully validated approval exists the Captain launches a fresh read-only provider process with the original requirements, full eventual diff, scope and check evidence. The reviewer actively probes normal behavior, realistic failures and affected integrations, and supports each finding with evidence. No finding quota applies.
 
 The runner records its actual structured report through the existing `quality-review --report` path. A free-text PASS or role-name change cannot replace that invocation. Reuse current evidence instead of adding a duplicate final review. Changes to the reviewed diff, requirements or relevant verification require focused re-review and a current report. Missing providers, invalid/incomplete reports or essential verification gaps produce `VERIFICATION BLOCKED`. See `pre-pr-review.md`.
 

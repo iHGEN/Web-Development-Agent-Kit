@@ -8,7 +8,8 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { captureReviewSnapshot, sameReviewSnapshot, validateReviewReport, storeReviewArtifact } from "./review-contract.mjs";
-import { sourceDigest } from "./quality-pipeline.mjs";
+import { assertChunksComplete } from "./chunk-state.mjs";
+import { evaluateQuality, sourceDigest } from "./quality-pipeline.mjs";
 import { checkExistingInstallationId, createReviewSandbox, withStableRuntimeInstallation } from "./review-sandbox.mjs";
 
 const PROVIDERS = ["codex", "claude", "gemini"];
@@ -22,6 +23,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const item = argv[i];
     if (item === "--json") { options.json = true; continue; }
+    if (item === "--reuse-current") { options.reuseCurrent = true; continue; }
     if (item === "--help" || item === "-h") { options.help = true; continue; }
     const equal = item.indexOf("=");
     const name = equal < 0 ? item : item.slice(0, equal);
@@ -45,7 +47,7 @@ function parseArgs(argv) {
 }
 
 function help() {
-  console.log(`Web Kit PR-Readiness Code Review\n\nUsage:\n  node .agent-core/bin/code-review.mjs --task-id TASK-042 [options]\n\nOptions:\n  --project <path>        Project root (default: current directory).\n  --task-id <id>          Existing PR-bound task with requirements and scope.\n  --provider <name>       auto | codex | claude | gemini (default: auto).\n  --timeout <seconds>     Provider time limit, 1–3600 (default: 180).\n  --json                 Print the final result as JSON.\n\nRuns a fresh read-only reviewer and records its actual report through the\nstrict PR-readiness gate. This provider process does not resume the builder's\nsession. Ordinary "review these changes" requests use the host assistant\nchanges-analysis route, which does not require this command.\nAuto selects Codex. Claude currently returns VERIFICATION BLOCKED because\nmanaged lifecycle hooks cannot be disabled or inspected safely before inference.\nGemini is blocked because its read-only mode cannot preserve configured policies.\nExit 0: READY TO OPEN PR; exit 4: NOT READY or VERIFICATION BLOCKED.\n`);
+  console.log(`Web Kit PR-Readiness Code Review\n\nUsage:\n  node .agent-core/bin/code-review.mjs --task-id TASK-042 [options]\n\nOptions:\n  --project <path>        Project root (default: current directory).\n  --task-id <id>          Existing PR-bound task with requirements and scope.\n  --provider <name>       auto | codex | claude | gemini (default: auto).\n  --timeout <seconds>     Provider time limit, 1–3600 (default: 180).\n  --reuse-current        Revalidate a passing current review before launching another.\n  --json                 Print the final result as JSON.\n\nRuns a fresh read-only reviewer and records its actual report through the\nstrict PR-readiness gate. This provider process does not resume the builder's\nsession. Ordinary "review these changes" requests use the host assistant\nchanges-analysis route, which does not require this command.\nAuto selects Codex. Claude currently returns VERIFICATION BLOCKED because\nmanaged lifecycle hooks cannot be disabled or inspected safely before inference.\nGemini is blocked because its read-only mode cannot preserve configured policies.\nExit 0: READY TO OPEN PR; exit 4: NOT READY or VERIFICATION BLOCKED.\n`);
 }
 
 function readState(project, relative) {
@@ -118,12 +120,23 @@ function launchSpec(executable, args) {
   return { command: executable, args };
 }
 
-function parseOutput(provider, stdout) {
+function parseOutput(provider, stdout, provenance) {
   let text = "";
   if (provider === "codex") {
     for (const line of String(stdout || "").split(/\r?\n/)) {
       let event;
       try { event = JSON.parse(line); } catch { continue; }
+      // This runner executes one turn. Only copy validated counters, never
+      // provider metadata or diagnostics. Cached input is a subset of input.
+      if (event?.type === "turn.completed" && event.usage) {
+        const { input_tokens, output_tokens, cached_input_tokens } = event.usage;
+        if ([input_tokens, output_tokens].every(n => Number.isSafeInteger(n) && n >= 0)) {
+          provenance.usage = { input_tokens, output_tokens };
+          if (Number.isSafeInteger(cached_input_tokens) && cached_input_tokens >= 0 && cached_input_tokens <= input_tokens) {
+            provenance.usage.cached_input_tokens = cached_input_tokens;
+          }
+        }
+      }
       if (event?.type === "item.completed" && ["agent_message", "assistant_message", "message"].includes(event.item?.type) && typeof event.item.text === "string") text = event.item.text;
       if (event?.type === "message" && event.role === "assistant" && typeof event.content === "string") text = event.content;
     }
@@ -666,7 +679,7 @@ async function invokeProvider(provider, project, repositoryRoot, contextFile, ti
         provenance.outer_sandbox = { ...outerSandbox.provenance, installation_setup_retries: runtimeSetupRetries };
       }
     }
-    return { report: parseOutput(provider.name, result.stdout), provenance };
+    return { report: parseOutput(provider.name, result.stdout, provenance), provenance };
   } finally {
     if (outerSandbox) await outerSandbox.close();
   }
@@ -682,7 +695,7 @@ function recordReview(project, taskId, reportPath) {
 }
 
 function beginReview(project, taskId, runId) {
-  const result = spawnSync(process.execPath, [path.join(here, "work-progress.mjs"), "quality-review", "--task-id", taskId, "--begin", "--run-id", runId, "--project", project], { cwd: project, encoding: "utf8", windowsHide: true, timeout: 30000, maxBuffer: 2 * MAX_JSON_BYTES });
+  const result = spawnSync(process.execPath, [path.join(here, "work-progress.mjs"), "quality-review", "--task-id", taskId, "--begin", "--run-id", runId, "--project", project, "--compact"], { cwd: project, encoding: "utf8", windowsHide: true, timeout: 30000, maxBuffer: 2 * MAX_JSON_BYTES });
   if (result.error || result.status !== 0) throw new Error("Could not start an independent review attempt. Check the active task and its review prerequisites.");
 }
 
@@ -690,6 +703,7 @@ function printResult(options, result) {
   if (options.json) console.log(JSON.stringify(result));
   else {
     console.log(`Code review: ${result.verdict}`);
+    if (result.reused) console.log("Revalidated existing review " + result.run_id + ". No reviewer was launched.");
     if (result.report_path) console.log(`Report: ${result.report_path}`);
     for (const reason of result.reasons || []) console.log(`- ${reason}`);
   }
@@ -722,6 +736,25 @@ async function main(argv) {
     let job = readState(project, `.agent-core/state/jobs/${options.taskId}.json`);
     if (job.task_id !== options.taskId || job.status === "DONE") throw new Error("Review requires the matching active task; reopen a completed task first.");
     if (job.pr_bound !== true) throw new Error("Code review requires PR protection. Mark this task --pr-bound and retain its pre-change scope snapshot.");
+    assertChunksComplete(project, job, job.chunks ? sourceDigest(project) : null);
+    // Reuse is explicit. A prior PASS alone is insufficient, and an ordinary
+    // review still starts a fresh independent provider. A changed job during
+    // validation must not supersede its newer review attempt.
+    const prior = job.quality?.code_review;
+    const attempt = job.quality?.review_attempt;
+    if (options.reuseCurrent && ["auto", "codex"].includes(options.provider)
+      && prior?.status === "PASS" && prior.provenance?.provider === "codex"
+      && attempt?.status === "COMPLETE" && prior.source === "codex-" + attempt.run_id
+      && !job.quality.known_findings?.some(finding => finding.severity !== "P3")) {
+      const gate = evaluateQuality(job, project);
+      const current = readState(project, `.agent-core/state/jobs/${options.taskId}.json`);
+      if (JSON.stringify(current) !== JSON.stringify(job)) throw new Error("Task changed while revalidating the prior review.");
+      if (gate.ok && gate.review_artifact_current) {
+        printResult(options, { task_id: options.taskId, run_id: attempt.run_id, provider: prior.provenance.provider,
+          verdict: "READY TO OPEN PR", review_verdict: "READY TO OPEN PR", reasons: [], report_path: prior.report_path, reused: true });
+        return 0;
+      }
+    }
     runId = crypto.randomUUID();
     beginReview(project, options.taskId, runId);
     attemptStarted = true;
@@ -740,7 +773,15 @@ async function main(argv) {
       reviewer_instructions: ["agents/code-reviewer.md", "rules/pre-pr-review.md"].map(file => path.join(project, ".agent-core", file)),
       specification: snapshot.specification, requirements: job.quality?.requirements || [],
       required_checks: job.quality?.required_checks || [], executed_checks: job.quality?.checks || [],
-      snapshot, change_evidence: changes.file, untracked_files: changes.untrackedPaths,
+      // Keep the full publication state and freshness digests in the runner's
+      // private receipt. The reviewer gets the actual patch and one copy of
+      // previous findings, without per-file Git object IDs.
+      snapshot: {
+        task_id: snapshot.task_id, repository_root: snapshot.repository_root, project_root: snapshot.project_root,
+        project_prefix: snapshot.project_prefix, specification: snapshot.specification, files: snapshot.files,
+        branch: snapshot.branch, base: snapshot.base, base_commit: snapshot.base_commit, merge_base: snapshot.merge_base,
+      },
+      change_evidence: changes.file, untracked_files: changes.untrackedPaths,
       previous_findings: snapshot.prior_findings || [], report_schema: reportSchema(),
     };
     fs.writeFileSync(contextFile, JSON.stringify(context, null, 2) + "\n", { mode: 0o600, flag: "wx" });

@@ -29,7 +29,7 @@ function readJson(file) {
 }
 function writeJsonAtomic(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
+  const tmp = `${file}.${crypto.randomUUID()}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, "utf8");
   fs.renameSync(tmp, file);
 }
@@ -274,7 +274,7 @@ function baseState(project, fingerprint) {
 function saveState(project, state) {
   state.updated_at = nowIso();
   writeJsonAtomic(path.join(project, STATE_REL), state);
-  syncGraphifyMetadata(project, state);
+  if (!args.stateOnly) syncGraphifyMetadata(project, state);
 }
 function initialize(project) {
   const fingerprint = projectFingerprint(project);
@@ -302,7 +302,7 @@ function status(project) {
   state.changed_files = fingerprint.changed_files;
   state.changed_file_count = fingerprint.changed_file_count;
   state.dirty = state.graph_ready && state.last_successful_fingerprint !== fingerprint.fingerprint;
-  syncGraphifyMetadata(project, state);
+  if (!args.stateOnly) syncGraphifyMetadata(project, state);
   console.log(JSON.stringify(state, null, 2));
   return 0;
 }
@@ -379,6 +379,9 @@ function refresh(project, taskId, retry, timeoutSeconds) {
   if (result.status !== 0) return markFallback(project, state, taskId, fingerprint, "failed", `Graphify refresh exited with status ${result.status}`);
 
   const refreshed = projectFingerprint(project);
+  if (args.stateOnly && refreshed.fingerprint !== fingerprint.fingerprint) {
+    return markFallback(project, state, taskId, refreshed, "stale", "Source changed during the graph update");
+  }
   Object.assign(state, {
     graph_ready: fs.existsSync(graphPath),
     routing_mode: fs.existsSync(graphPath) ? "graphify-assisted" : "standard",
@@ -409,6 +412,8 @@ function parseArgs(argv) {
     else if (arg.startsWith("--project=")) out.project = arg.slice(10);
     else if (arg === "--task-id") out.taskId = argv[++i] || null;
     else if (arg.startsWith("--task-id=")) out.taskId = arg.slice(10);
+    else if (arg === "--state-only") out.stateOnly = true;
+    else if (arg === "--chunk-files") out.chunkFiles = true;
     else if (arg === "--initialize") out.initialize = true;
     else if (arg === "--status") out.status = true;
     else if (arg === "--retry") out.retry = true;
@@ -417,8 +422,39 @@ function parseArgs(argv) {
   return out;
 }
 
+// Automatic refresh must not rewrite a tracked graph, installation metadata
+// or existing user changes outside the declared scope. The regular explicit
+// command retains its original behavior for user-managed snapshots.
+function managedOutputSafe(project, taskId) {
+  for (const rel of [".agent-core", ".agent-core/state", STATE_REL, "graphify-out", GRAPH_REL]) {
+    if (fs.lstatSync(path.join(project, rel), { throwIfNoEntry: false })?.isSymbolicLink()) return false;
+  }
+  let root = project;
+  while (!fs.existsSync(path.join(root, ".git"))) {
+    if (path.dirname(root) === root) return true;
+    root = path.dirname(root);
+  }
+  const output = ["graphify-out", posix(STATE_REL)];
+  if (runGit(project, ["ls-files", "-z", "--", ...output])?.length !== 0) return false;
+  if (runGit(project, ["diff", "--cached", "--name-only", "-z", "--", ...output])?.length !== 0) return false;
+  if (taskId && fs.existsSync(path.join(project, ".agent-core/state/scope", taskId + ".json"))) {
+    // Otherwise generated output itself invalidates the scope snapshot.
+    return Boolean(runGit(project, ["check-ignore", "-q", "--", "graphify-out/"]));
+  }
+  return true;
+}
+
 const args = parseArgs(process.argv.slice(2));
 const project = path.resolve(args.project);
-process.exitCode = args.initialize ? initialize(project)
-  : args.status ? status(project)
-    : refresh(project, args.taskId, args.retry, args.timeout);
+// The chunk runner sends only its paths, never source. Reuse this gate’s
+// source filter and avoid walking or fingerprinting a docs-only change.
+if (args.chunkFiles && !JSON.parse(fs.readFileSync(0, "utf8")).some(graphRelevant)) {
+  console.log("skip-non-source");
+} else if (args.stateOnly && !args.status && !managedOutputSafe(project, args.taskId)) {
+  console.log("Graphify output is protected. Use standard source navigation.");
+  process.exitCode = 4;
+} else {
+  process.exitCode = args.initialize ? initialize(project)
+    : args.status ? status(project)
+      : refresh(project, args.taskId, args.retry, args.timeout);
+}
