@@ -39,7 +39,8 @@ export function resolveNamedFile(project, baseline, changes, file) {
   if (changes.files.some(change => change.file === file)) return file;
   const root = measurementRoot(project, baseline);
   if (fs.existsSync(path.join(root, file))) return file;
-  const prefix = path.relative(fs.realpathSync(root), fs.realpathSync(project)).split(path.sep).join("/");
+  // The native form also expands Windows short names such as RUNNER~1.
+  const prefix = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(project)).split(path.sep).join("/");
   return prefix && !prefix.startsWith("..") ? prefix + "/" + file : file;
 }
 function fileHash(project, relative) {

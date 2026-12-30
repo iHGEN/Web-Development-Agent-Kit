@@ -658,7 +658,11 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     const commandArgs = npmScript ? ["run", "--", npmScript] : definition.args;
     let child;
     try {
-      const launch = npmScript ? { command: commandName, args: commandArgs, shell: process.platform === "win32" }
+      // "npm test" registered as a command is the same thing as --script test. Windows
+      // can start npm only through its shell, which is safe for a validated script name.
+      const sameScript = npmScript || (/^npm(\.cmd)?$/i.test(commandName) ? executedScript({ command: commandName, args: commandArgs }) : null);
+      const viaNpm = sameScript && /^[a-zA-Z0-9_:-]{1,80}$/.test(sameScript) && Object.hasOwn(packageScripts(project), sameScript);
+      const launch = viaNpm ? { command: process.platform === "win32" ? "npm.cmd" : "npm", args: ["run", "--", sameScript], shell: process.platform === "win32" }
         : resolveCheckCommand(commandName, commandArgs, { cwd: project });
       child = spawnSync(launch.command, launch.args, {
         cwd: project, windowsHide: true, shell: launch.shell,

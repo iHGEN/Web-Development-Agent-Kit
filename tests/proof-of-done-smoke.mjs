@@ -399,6 +399,8 @@ try {
   // Second and third review rounds.
   const reply = (...items) => ({ requirements: items.map(([id, status, evidence = [], reason = "seen"]) => ({ id, status, reason, evidence })), unfinished: [], summary: "checked" });
   const prompt = () => { const input = JSON.parse(fs.readFileSync(env.FAKE_SEEN, "utf8")).input; return JSON.parse(input.slice(input.indexOf("EVIDENCE:") + 9)); };
+  // Fill a bounded log with copies of its last entry, then let real commands push it over the limit.
+  const pad = (q, id, log, count) => { const job = q.job(id); const entries = log(job); const last = entries.at(-1); while (entries.length < count) entries.push({ ...last }); fs.writeFileSync(path.join(q.dir, ".agent-core/state/jobs", id + ".json"), JSON.stringify(job)); };
   const takeover = (q, id, agent, status = "IMPLEMENTING") => ["update", "--task-id", id, "--status", status, "--agent", agent];
   const delayed = async (q, args, meanwhile) => {
     const wait = path.join(root, "gate-" + Math.random().toString(36).slice(2));
@@ -505,7 +507,9 @@ try {
     const q = newProject("r2-f005", { test: "node -e 0" });
     begin(q, "T"); write(q.dir, "src/api.js", api); check(q, "T"); answer(pass(step)); q.ok("validate-work", "--task-id", "T");
     q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--unfinished", "build the missing page"); q.ok(...takeover(q, "T", "frontend"));
-    for (let i = 0; i < 51; i++) q.fail("handoff", "--task-id", "T", "--from", "frontend", "--to", "backend", "--step", "page", "--file", "missing.js");
+    const reject = () => q.fail("handoff", "--task-id", "T", "--from", "frontend", "--to", "backend", "--step", "page", "--file", "missing.js");
+    reject(); pad(q, "T", job => job.handoffs, 49); for (let i = 0; i < 3; i++) reject();
+    assert(!q.job("T").handoffs.some(item => item.missing), "the unfinished entry should have left the log");
     assert.match(q.fail(...done("T")), /changed after validation/);
     answer(pass(step)); assert.match(q.fail("validate-work", "--task-id", "T"), /HANDOFF-1: the validator gave no answer/); assert.match(JSON.stringify(prompt()), /build the missing page/);
   });
@@ -557,7 +561,8 @@ try {
     start(q, "T"); q.ok("check-require", "--task-id", "T", "--id", "suite", "--script", "test:integration"); write(q.dir, "src/api.js", api);
     q.ok("check-run", "--task-id", "T", "--check", "suite"); check(q, "T", "test:unit"); q.ok("check-require", "--task-id", "T", "--id", "suite", "--script", "lint"); q.ok("check-run", "--task-id", "T", "--check", "suite");
     assert.match(q.fail(...done("T")), /test:integration/);
-    for (let i = 0; i < 51; i++) check(q, "T", "test:unit");
+    pad(q, "T", job => job.quality.checks, 49);
+    for (let i = 0; i < 3; i++) check(q, "T", "test:unit");
     q.ok("check-run", "--task-id", "T", "--check", "suite"); assert.match(q.fail(...done("T")), /test:integration/);
     write(q.dir, "it.cjs", "process.exit(0);\n"); for (const name of ["test:integration", "test:unit"]) check(q, "T", name); q.ok("check-run", "--task-id", "T", "--check", "suite"); q.ok(...done("T"));
     // A command that never started cannot be rerun, so a reviewer decides instead of the task being stuck.
@@ -615,7 +620,9 @@ try {
     write(q.dir, "package.json", JSON.stringify({ name: "x", scripts: { test: "node -e 0", lint: "node -e 0" } })); commit(q.dir);
     for (const [id, args, counts] of [["A", ["test"], true], ["B", ["run", "test"], true], ["C", ["run", "lint"], false], ["D", ["test", "--", "extra"], false], ["E", ["--version"], false]]) {
       start(q, id); write(q.dir, "src/api.js", api + "// " + id + "\n");
-      q.ok("check-require", "--task-id", id, "--id", "check", "--command", "npm", ...args.flatMap(value => ["--arg", value])); assert.equal(q.ok("check-run", "--task-id", id, "--check", "check").status, "PASS");
+      q.ok("check-require", "--task-id", id, "--id", "check", "--command", "npm", ...args.flatMap(value => ["--arg", value])); const ran = q.ok("check-run", "--task-id", id, "--check", "check").status;
+      // Windows cannot start other npm forms directly. They must not count there either.
+      if (counts || process.platform !== "win32") assert.equal(ran, "PASS");
       if (counts) q.ok(...done(id)); else assert.match(q.fail(...done(id)), /Tests have not passed/);
     }
   });
