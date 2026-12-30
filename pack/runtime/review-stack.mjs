@@ -104,10 +104,12 @@ function schedule(entries, progress) {
       || job.quality?.review_attempt?.status === "RUNNING") fail("Resolve active or blocked work on " + branch + " first.");
     if (!approved(project, job)) {
       if (job.status === "DONE") fail("Reopen stale completed task " + task_id + " on " + branch + ".");
-      // Stack clearance is an explicit PR-wide operation. Never loop back
-      // to an already finished scoped review while waiting for that gate.
-      const mode = job.quality?.last_feature_review?.verdict === "PASS" && !job.quality.known_findings?.some(f => f.severity !== "P3")
-        ? "--reuse-current" : "--incremental";
+      // A damaged approval can leave no changed paths for a scoped review.
+      // Revalidate the full PR unless a repair still needs work or confirmation.
+      const quality = job.quality;
+      const previous = quality?.code_review?.report_path || quality?.last_feature_review?.verdict === "PASS";
+      const queued = quality?.finding_ledger?.entries.some(e => e.status === "OPEN" || e.status === "VERIFIED");
+      const mode = previous && !queued ? "--reuse-current" : "--incremental";
       next = { ...entry, head, base_commit, argv: ["node", reviewer, "--project", project, "--task-id", task_id, mode, "--json"] };
       break;
     }

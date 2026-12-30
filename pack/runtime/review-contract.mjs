@@ -133,7 +133,7 @@ function validPublicationState(state, files) {
   return true;
 }
 
-export function captureReviewSnapshot(project, job, sourceDigest) {
+export function captureReviewSnapshot(project, job, sourceDigest, { allowEmpty = false } = {}) {
   if (!safeId(job.task_id) || typeof sourceDigest !== "function") throw new Error("Review needs a valid task and source fingerprint function.");
   const layout = repositoryContext(project);
   project = layout.projectRoot;
@@ -145,6 +145,11 @@ export function captureReviewSnapshot(project, job, sourceDigest) {
   const r = spawnSync(process.execPath, [guard, "check", "--task-id", job.task_id, "--project", project], {
     cwd: project, encoding: "utf8", windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024,
   });
+  if (allowEmpty && r.status === 1 && r.stdout) {
+    const failure = JSON.parse(r.stdout);
+    if (failure.verdict === "FAIL" && failure.publication_state?.length === 0
+      && failure.errors?.length === 1 && failure.errors[0] === "No task changes found for a pre-PR review.") return null;
+  }
   if (r.error || r.status !== 0) throw new Error("Review requires a passing current scope check: " + (r.error?.message || r.stdout || r.stderr));
   const checked = JSON.parse(r.stdout);
   if (checked.verdict !== "PASS" || !/^[a-f0-9]{64}$/.test(checked.change_digest || "")) throw new Error("Scope guard supplied no valid review fingerprint.");
@@ -153,13 +158,13 @@ export function captureReviewSnapshot(project, job, sourceDigest) {
   const baseCommit = git(repository, ["rev-parse", "--verify", `${scope.base}^{commit}`]).trim();
   const mergeBase = baseCommit === head ? head : git(repository, ["merge-base", baseCommit, head]).trim();
   const index = git(repository, ["ls-files", "--stage", "-z"]);
-  const lists = [
-    ...(mergeBase === head ? [] : [["diff", "--name-only", "--no-renames", "-z", mergeBase, head]]),
-    ["diff", "--cached", "--name-only", "--no-renames", "-z", head],
-    ["diff", "--name-only", "--no-renames", "-z"],
-    ["ls-files", "--others", "--exclude-standard", "-z"],
-  ];
-  const paths = new Set(lists.flatMap(args => git(repository, args).split("\0").filter(Boolean)));
+  const names = args => git(repository, args).split("\0").filter(Boolean);
+  const committed = new Set(mergeBase === head ? [] : names(["diff", "--name-only", "--no-renames", "-z", mergeBase, head]));
+  const staged = new Set(names(["diff", "--cached", "--name-only", "--no-renames", "-z", head]));
+  const paths = new Set([...committed, ...staged,
+    ...names(["diff", "--name-only", "--no-renames", "-z"]),
+    ...names(["ls-files", "--others", "--exclude-standard", "-z"]),
+  ]);
   const records = git(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"]).split("\0").filter(Boolean);
   // Ignore only untracked bookkeeping. Projects that ignore state entirely
   // need no additional history queries. Keep this inventory independent of
@@ -178,6 +183,21 @@ export function captureReviewSnapshot(project, job, sourceDigest) {
   if (!files.length || files.length > 5000 || files.some(f => !safeRelative(f))) throw new Error("Review change list is empty, unsafe, or too large.");
   if (checked.publication_head !== head || !validPublicationState(checked.publication_state, files)) {
     throw new Error("Scope guard supplied no current publication evidence. Update the installed guard and rerun review on unchanged source.");
+  }
+  // Only retain extra Git versions which can publish different content.
+  // Staging the already-reviewed working bytes must not invalidate a receipt.
+  const stagedEntries = new Map();
+  if (staged.size) for (const line of index.split("\0")) {
+    const tab = line.indexOf("\t");
+    const file = line.slice(tab + 1);
+    if (tab >= 0 && staged.has(file)) stagedEntries.set(file, line.slice(0, tab));
+  }
+  for (const item of checked.publication_state) {
+    const variants = {};
+    if (committed.has(item.file) && item.head_entry !== item.working_entry) variants.head = item.head_entry;
+    const entry = stagedEntries.get(item.file) ?? null;
+    if (staged.has(item.file) && entry !== item.working_entry) variants.index = entry;
+    if (Object.keys(variants).length) item.variants = variants;
   }
   const status = records.filter(entry => !generated(entry.slice(3))).join("\0");
   const source = sourceDigest(project);
@@ -310,6 +330,16 @@ function validateEnvelope(envelope, job) {
     || p.fresh_session !== true || p.read_only !== true || !Number.isSafeInteger(p.pid) || p.pid <= 0 || p.exit_code !== 0
     || !Number.isFinite(Date.parse(p.started_at)) || !Number.isFinite(Date.parse(p.completed_at))
     || Date.parse(p.completed_at) < Date.parse(p.started_at)) throw new Error("Review has no valid fresh provider execution record.");
+}
+
+// Scoped reports must remain separate from whole-PR approval artifacts.
+export function storeFeatureArtifact(project, taskId, runId, report) {
+  if (!safeId(taskId) || !safeId(runId)) throw new Error("Invalid feature review identifiers.");
+  const relative = `.agent-core/state/feature-reviews/${taskId}/${runId}.json`;
+  const data = JSON.stringify(report) + "\n";
+  if (Buffer.byteLength(data) > MAX_ARTIFACT) throw new Error("Feature report exceeds the evidence size limit.");
+  fs.writeFileSync(safeStatePath(project, relative, true), data, { flag: "wx", mode: 0o600 });
+  return relative;
 }
 
 export function storeReviewArtifact(project, job, envelope) {

@@ -55,4 +55,6 @@ Fixing `session` reviews `session`, `room` and `screen`. Fixing `room` reviews `
 
 Checkpoints belong to the task. `REVIEWED` records the exact inputs last inspected. A relevant file, provider, contract or base change makes that receipt `STALE`. Unreviewed nodes are `PENDING`. A partially reviewed group shows `PARTIAL` until all its children pass. Failed and incomplete reviews remain visible. Repeating an already current fix can return `reused: true` without another model call. A scoped pass cannot complete the job or approve the PR.
 
+If a caller shows the bug and the repair changes its provider, include the provider with `--depends-on` when checking that finding. On resume, `--incremental` keeps each finding paired with its own inputs. A scoped review advances only the files it covered. Other edits and reversions stay visible. Divergent staged and committed versions require inspection. Scoped reports are saved under `.agent-core/state/feature-reviews/` separately from PR approvals.
+
 Aliases, computed imports, runtime registration, service contracts and other languages need explicit links. Use `--depends-on <caller-path>` for additional callers and tests. A failed inventory or unsafe path blocks scoped review. Never widen a repair to the whole PR automatically. See [the review routes](pre-pr-review.md#2-choose-the-review-scope).

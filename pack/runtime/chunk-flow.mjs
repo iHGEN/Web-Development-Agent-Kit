@@ -1,7 +1,7 @@
 // One job, one active step. The calling worker continues from the returned
 // packet in its existing conversation. This module never starts another model.
 import { chunkGuidance, refreshChunkGraph } from "./chunk-guidance.mjs";
-import { chunkState, parseChunks, currentIntegration } from "./chunk-state.mjs";
+import { chunkState, parseChunks, currentIntegration, isStopped } from "./chunk-state.mjs";
 import { invalidatePlan, invalidateReview, runQualityCommand, scopeState, sourceDigest } from "./quality-pipeline.mjs";
 
 export function budgetStop(job) {
@@ -16,7 +16,7 @@ function next(project, job, state) {
   const { active, verified, total } = state;
   const base = { task_id: job.task_id, verified, total };
   if (job.status === "DONE") return { ...base, action: "DONE" };
-  const stop = budgetStop(job);
+  const stop = isStopped(job.status) ? job.next_action || job.status : budgetStop(job);
   if (stop) return { ...base, action: "STOP", reason: stop };
   if (job.governance.plan_required && job.plan.status !== "APPROVED") return { ...base, action: "PLAN", id: active?.item.id };
   if (!active) return { ...base, action: currentIntegration(job, sourceDigest(project)) ? "VALIDATE" : "INTEGRATE",

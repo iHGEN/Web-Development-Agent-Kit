@@ -779,8 +779,8 @@ async function main(argv) {
     let job = readState(project, `.agent-core/state/jobs/${options.taskId}.json`);
     if (job.task_id !== options.taskId || (job.status === "DONE" && !options.featureStatus)) throw new Error("Review requires the matching active task; reopen a completed task first.");
     if (job.pr_bound !== true) throw new Error("Code review requires PR protection. Mark this task --pr-bound and retain its pre-change scope snapshot.");
-    const scoped = async (fixes, dependencies = []) => {
-      const result = await runFeatureReview(project, { ...options, fixes, dependencies }, (file, root, id) =>
+    const scoped = async (fixes, dependencies = [], repairs = []) => {
+      const result = await runFeatureReview(project, { ...options, fixes, dependencies, repairs }, (file, root, id) =>
         invokeProvider(chooseProvider(options.provider), project, root, file, options.timeoutMs, id, true));
       printResult(options, result);
       return ["FEATURES REVIEWED", "FEATURE STATUS"].includes(result.verdict) ? 0 : 4;
@@ -801,7 +801,7 @@ async function main(argv) {
       }
       const verified = ledger?.entries.filter(e => e.status === "VERIFIED") || [];
       if (verified.length) {
-        return await scoped(verified.map(e => e.file), verified.flatMap(e => e.files.filter(f => f !== e.file)));
+        return await scoped([], [], verified);
       }
       if (job.quality?.last_feature_review) return await scoped([]);
       if (job.status === "FIXING" && !job.quality?.feature_baseline) {

@@ -204,8 +204,14 @@ function trustedTestInvocation(command) {
   }
   if (/^bun\s+test[\w:-]+(?:\s|$)/i.test(command)) return /^bun\s+test[\w:-]+$/i.test(command.trim());
   if (!/^node\s+--test(?:\s|$)/i.test(command)) return true;
+  return nodeTestReporter(command) === "tap";
+}
+
+// Recognize the built-in spec reporter for an evidence-only retry. Its
+// output must never be trusted, even if a test prints a TAP-like summary.
+function nodeTestReporter(command) {
   const args = command.trim().split(/\s+/).slice(2);
-  let reporters = 0;
+  let reporter;
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index];
     if (!token.startsWith("-")) continue; // Positional test file or directory.
@@ -213,14 +219,15 @@ function trustedTestInvocation(command) {
     const option = (separator < 0 ? token : token.slice(0, separator)).toLowerCase().replaceAll("_", "-");
     const inlineValue = separator < 0 ? undefined : token.slice(separator + 1);
     if (option === "--experimental-test-coverage" && inlineValue === undefined) continue;
-    if (!["--test-reporter", "--test-concurrency", "--test-timeout"].includes(option)) return false;
+    if (!["--test-reporter", "--test-concurrency", "--test-timeout"].includes(option)) return null;
     const value = inlineValue ?? args[++index];
-    if (!value || value.startsWith("-")) return false;
+    if (!value || value.startsWith("-")) return null;
     if (option === "--test-reporter") {
-      if (++reporters > 1 || value !== "tap") return false;
-    } else if (!/^\d+$/.test(value) || Number(value) < 1 || !Number.isSafeInteger(Number(value))) return false;
+      if (reporter || !["tap", "spec"].includes(value)) return null;
+      reporter = value;
+    } else if (!/^\d+$/.test(value) || Number(value) < 1 || !Number.isSafeInteger(Number(value))) return null;
   }
-  return true;
+  return reporter ?? "tap";
 }
 const testCheck = (text, project) => {
   const command = safeCommand(text, project);
@@ -388,15 +395,22 @@ function unverifiedBunConfig(project) {
   return ["bunfig.toml", ".bunfig.toml"].some(name => fs.existsSync(path.join(project, name)));
 }
 
+// The boolean API remains fail-closed for callers deciding whether to trust
+// a script. Only the verifier distinguishes a retryable reporter mismatch.
 export function maskedPackageTestScript(project, command) {
+  return packageTestStatus(project, command) !== "trusted";
+}
+
+function packageTestStatus(project, command) {
   // Unlike `bun run test`, `bun test` invokes Bun's built-in runner and does
   // not require a test script in package.json.
-  if (/^bun\s+test(?:\s|$)/i.test(shellCommand(command))) return unverifiedBunConfig(project);
+  if (/^bun\s+test(?:\s|$)/i.test(shellCommand(command))) return unverifiedBunConfig(project) ? "masked" : "trusted";
   const match = shellCommand(command).match(/^(npm|pnpm|yarn|bun)\s+(?:run\s+)?(test[\w:-]*)(?=\s|$)(.*)$/i);
-  if (!match) return false;
+  if (!match) return "trusted";
   let targets;
-  try { targets = npmScriptTargets(project, match[1].toLowerCase(), match[3]); } catch { return true; }
-  return targets.some(target => {
+  try { targets = npmScriptTargets(project, match[1].toLowerCase(), match[3]); } catch { return "masked"; }
+  let unsupportedReporter = false;
+  const masked = targets.some(target => {
     let scripts;
     try { scripts = readSafePackageManifest(target).scripts; } catch { return true; }
     const visiting = new Set();
@@ -426,6 +440,12 @@ export function maskedPackageTestScript(project, command) {
         // Audits/lints/builds may supplement tests, but their stdout (including
         // forged TAP) can NEVER substitute for a recognized test runner.
         if (testCheck(simple)) sawDirectTestRunner = true;
+        else if (/^node\s+--test\s/i.test(simple) && safeCommand(simple) && testPattern.test(simple)
+          && nodeTestReporter(simple) === "spec") {
+          sawDirectTestRunner = true;
+          unsupportedReporter = true;
+          return false; // Still inspect every other command and lifecycle hook.
+        }
         // An opaque wrapper or non-check command could swallow a failure and
         // manufacture pass-looking output. Require recognizable direct checks.
         return !check(simple);
@@ -446,6 +466,7 @@ export function maskedPackageTestScript(project, command) {
     };
     return unsafe(match[2]) || !sawDirectTestRunner;
   });
+  return masked ? "masked" : unsupportedReporter ? "unsupported" : "trusted";
 }
 
 // A successful process exit is not evidence that tests ran (e.g. --help).
@@ -661,7 +682,7 @@ function readyReport(report) {
     && Array.isArray(unresolved) && unresolved.length === 0 && !contradictoryFinding;
 }
 
-function boundedVerificationText(value, limit) {
+function redactedVerificationText(value) {
   let text = String(value || "");
   // Tool output can quote source/configuration credentials despite the child
   // environment restrictions. Keep diagnostic excerpts local to the workflow,
@@ -670,13 +691,17 @@ function boundedVerificationText(value, limit) {
     if (/(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY|CREDENTIAL|API_KEY|DATABASE_URL|MONGODB_URI)/i.test(name)
         && typeof secret === "string" && secret.length >= 8) text = text.replaceAll(secret, "[REDACTED]");
   }
-  text = text
+  return text
     .replace(/-----BEGIN ((?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, "[REDACTED PRIVATE KEY]")
     .replace(/\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9_]{36,}|AKIA[A-Z0-9]{16}|sk_live_[A-Za-z0-9]{20,}|sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{12,})\b/g, "[REDACTED]")
     .replace(/(\bauthorization\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
     .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9_.~+/=-]{8,}/gi, "[REDACTED]")
     .replace(/(["']?\b[A-Za-z0-9_.-]*(?:token|secret|pass(?:word|phrase|wd)|private[_-]?key|credentials?|api[_-]?key)["']?\s*[:=]\s*)(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)|[^\s,;]+)/gi, "$1[REDACTED]")
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[REDACTED]@");
+}
+
+function boundedVerificationText(value, limit) {
+  const text = redactedVerificationText(value);
   if (text.length <= limit) return text;
   const marker = "\n[diagnostic excerpt truncated]\n";
   const head = Math.floor((limit - marker.length) / 4);
@@ -880,10 +905,16 @@ async function verifyCandidate({ gitBin, worktree, temporary, candidateTree, pas
     }
     const failedExecutions = verifier.commands.filter(item => item.exitCode !== 0 && !benignSearchMiss(item, candidate));
     const suspicious = verifier.commands.filter(item => suspiciousValidation(item.command, candidate));
-    const realChecks = verifier.commands.filter(item => check(item.command, candidate))
+    const recognized = verifier.commands.filter(item => check(item.command, candidate))
       .map(item => ({ ...item, auditedCommand: safeCommand(item.command, candidate) }));
-    const failedTestOutputs = realChecks.filter(item => testCheck(item.auditedCommand) && failedTestSummary(item.output));
-    const maskedScripts = realChecks.filter(item => testCheck(item.auditedCommand) && maskedPackageTestScript(candidate, item.auditedCommand));
+    const failedTestOutputs = recognized.filter(item => testCheck(item.auditedCommand) && failedTestSummary(item.output));
+    const realChecks = [], maskedScripts = [];
+    for (const item of recognized) {
+      const status = testCheck(item.auditedCommand) ? packageTestStatus(candidate, item.auditedCommand) : "trusted";
+      if (status === "unsupported") suspicious.push(item);
+      else if (status === "masked") maskedScripts.push(item);
+      else realChecks.push(item);
+    }
     const passed = realChecks.some(item => testCheck(item.auditedCommand) && item.exitCode === 0
       && executedTestCount(item.output, item.auditedCommand) > 0)
       && failedExecutions.length === 0 && suspicious.length === 0
@@ -899,12 +930,12 @@ async function verifyCandidate({ gitBin, worktree, temporary, candidateTree, pas
       retryFeedback = feedback;
       continue;
     }
-    // Include actual diagnostics so two distinct failures of the same test
-    // command can still make progress. Ignore TAP timing noise and checkout paths.
-    const normalize = text => text.replaceAll(candidate, "<candidate>")
+    // Hash the complete redacted capture, independently of the excerpt
+    // budget above. Ignore TAP timing noise and temporary checkout paths.
+    const normalize = text => redactedVerificationText(text).replaceAll(candidate, "<candidate>")
       .replaceAll(candidate.replaceAll("\\", "/"), "<candidate>").replace(/^\s*#?\s*duration_ms:? .+$/gm, "");
     const failed = [...failedExecutions, ...failedTestOutputs, ...maskedScripts].map(item =>
-      JSON.stringify([normalize(item.command), item.exitCode, normalize(boundedVerificationText(item.output, 2048))])).sort();
+      JSON.stringify([normalize(item.command), item.exitCode, normalize(item.output)])).sort();
     return { feedback, blocker: crypto.createHash("sha256").update(JSON.stringify(failed)).digest("hex") };
   }
 }

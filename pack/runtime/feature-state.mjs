@@ -23,7 +23,7 @@ function declared(job, snapshot) {
   }));
 }
 
-export function featureState(job, snapshot, roots = [], callers = []) {
+export function featureState(job, snapshot, roots = [], callers = [], repairLinks = []) {
   const definitions = declared(job, snapshot);
   const byId = new Map(), owners = new Map();
   const add = ({ id, files, parent, depends_on = [], requirements }) => {
@@ -37,7 +37,10 @@ export function featureState(job, snapshot, roots = [], callers = []) {
     }
   };
   definitions.forEach(add);
-  const files = new Set(snapshot.files);
+  // Paths that left the diff (for example a committed revert) still need
+  // comparison against the previously reviewed version.
+  const files = new Set([...snapshot.files, ...(job.quality.feature_baseline || []).map(([file]) => file)]);
+  const variants = new Map(snapshot.publication_state.filter(p => p.variants).map(p => [p.file, p.variants]));
   const selected = [...new Set(roots.flatMap(root => {
     if (files.has(root)) return [root];
     const candidates = byId.get(root)?.files.filter(file => files.has(file));
@@ -51,12 +54,13 @@ export function featureState(job, snapshot, roots = [], callers = []) {
       add({ id, files: [file] });
     }
   };
-  snapshot.files.forEach(register);
-  planImpact([], callers);
+  files.forEach(register);
+  const additions = [...repairLinks, ...selected.flatMap(file => callers.map(caller => [file, caller]))];
+  planImpact([], additions.flat());
   const links = new Map((job.quality.feature_links || []).map(pair => [JSON.stringify(pair), pair]));
-  for (const caller of callers) {
+  for (const [file, caller] of additions) {
     if (!files.has(caller) && !fingerprint(snapshot.repository_root, caller)) throw new Error("Missing declared caller: " + caller);
-    for (const file of selected) links.set(JSON.stringify([file, caller]), [file, caller]);
+    links.set(JSON.stringify([file, caller]), [file, caller]);
   }
   for (const [file, caller] of links.values()) {
     register(file);
@@ -110,7 +114,7 @@ export function featureState(job, snapshot, roots = [], callers = []) {
     const key = hash([snapshot.branch, snapshot.base_commit, snapshot.requirements_digest,
       [...depends].sort().map(name => {
         const node = byId.get(name);
-        return [node, node.files.map(version)];
+        return [node, node.files.map(file => variants.has(file) ? [version(file), variants.get(file)] : version(file))];
       })]);
     inputs.set(id, key);
     return key;
@@ -151,16 +155,33 @@ export function rememberFull(job, snapshot, report, runId) {
     const ids = state.features.filter(f => f.files.length && f.files.every(file => covered.has(file))).map(f => f.id);
     markFeatures(job, state, ids, "REVIEWED", runId, committedHead(snapshot));
     job.quality.feature_baseline = workingVersions(snapshot);
+    delete job.quality.feature_pending;
   } catch {
     job.quality.feature_reviews = [];
     delete job.quality.feature_baseline;
+    delete job.quality.feature_pending;
   }
 }
 
 export function committedHead(snapshot) {
-  return snapshot.publication_state.every(p => p.head_entry === p.working_entry) ? snapshot.head : null;
+  return snapshot.publication_state.every(p => !p.variants && p.head_entry === p.working_entry) ? snapshot.head : null;
 }
 
 export function workingVersions(snapshot) {
-  return snapshot.publication_state.map(({ file, working_entry }) => [file, working_entry]);
+  return snapshot.publication_state.map(({ file, working_entry, variants }) =>
+    [file, variants ? hash([working_entry, variants]) : working_entry]);
+}
+
+// Establish an observation point for other, initially pending work, without
+// granting it a receipt or advancing it when an unrelated file is reviewed.
+export function advanceBaseline(quality, versions, files) {
+  const covered = new Set(files);
+  const previous = new Map(quality.feature_baseline);
+  const pending = quality.feature_pending ?? (quality.feature_baseline ? [] : [...versions]);
+  quality.feature_pending = pending.filter(([file]) => !covered.has(file));
+  for (const file of covered) {
+    if (versions.has(file)) previous.set(file, versions.get(file));
+    else previous.delete(file);
+  }
+  quality.feature_baseline = [...previous];
 }

@@ -7,7 +7,7 @@
     "web-kit": "bin/web-kit-entry.js"
   },
   "scripts": {
-    "test:feature-review": "node tests/feature-impact-smoke.mjs && node tests/feature-imports-smoke.mjs && node tests/feature-review-smoke.mjs && node tests/feature-runner-smoke.mjs && node tests/feature-review-fixture-smoke.mjs && node tests/benchmark-feature-review-smoke.mjs",
+    "test:feature-review": "node tests/feature-impact-smoke.mjs && node tests/feature-imports-smoke.mjs && node tests/feature-review-smoke.mjs && node tests/feature-runner-smoke.mjs && node tests/feature-repair-smoke.mjs && node tests/large-feature-review-smoke.mjs && node tests/feature-review-fixture-smoke.mjs && node tests/benchmark-feature-review-smoke.mjs",
     "test:review-stack": "node tests/finding-ledger-smoke.mjs && node tests/finding-focus-smoke.mjs && node tests/review-stack-smoke.mjs",
     "test:incremental": "node tests/chunks-smoke.mjs && node tests/chunk-guidance-smoke.mjs && node tests/changes-autofix-feedback-smoke.mjs",
     "test:speckit": "node tests/speckit-setup-smoke.mjs && node tests/speckit-handoff-smoke.mjs && node tests/speckit-preset-smoke.mjs && node tests/speckit-cli-smoke.mjs",

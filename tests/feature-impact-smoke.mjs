@@ -34,6 +34,28 @@ const nested = [
 assert.deepEqual(planImpact(nested, ["room/login.ts"]).affected, ["archive", "display", "login", "remote", "tv"]);
 assert.deepEqual(planImpact(nested, ["tv.ts"]).files, ["remote.ts", "tv.ts"]);
 
+// A dependency can point to a group that owns no files itself. Both of its
+// children and their callers are in scope, but the provider's siblings are not.
+const groups = [
+  { id: "account", files: [] },
+  { id: "session", files: ["session.js"], parent: "account" },
+  { id: "avatar", files: ["avatar.js"], parent: "account" },
+  { id: "room", files: [], depends_on: ["session"] },
+  { id: "chat", files: ["chat.js"], parent: "room" },
+  { id: "members", files: ["members.js"], parent: "room" },
+  { id: "screen", files: ["screen.js"], depends_on: ["chat"] },
+];
+assert.deepEqual(planImpact(groups, ["session.js"]), {
+  affected: ["chat", "members", "room", "screen", "session"],
+  files: ["chat.js", "members.js", "screen.js", "session.js"],
+  unmapped: [],
+});
+assert.deepEqual(planImpact(groups, ["chat.js"]).files, ["chat.js", "screen.js"]);
+// The parent can be signalled first by a child, then become a consumer via
+// a different edge later in the same traversal. Its children still expand.
+assert.deepEqual(planImpact(groups, ["chat.js", "session.js"]).files,
+  ["chat.js", "members.js", "screen.js", "session.js"]);
+
 for (const file of ["", "  ", "/abs", "./a", "../b", "a//b", "x/../a", "C:/x", "a\\b", "*.ts", ".git/config", "a\0b", 1]) {
   assert.throws(() => planImpact(features, [file]), /path/);
   assert.throws(() => planImpact([{ id: "bad", files: [file] }], []), /path/);

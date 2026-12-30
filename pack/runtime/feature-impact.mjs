@@ -50,18 +50,14 @@ export function planImpact(features, changedPaths) {
     if (!owners.has(file)) unmapped.add(file);
     else for (const owner of owners.get(file)) affected.add(owner);
   }
-  // A direct edit to a parent's shared file can affect all its descendants.
-  for (const id of affected) for (const child of children.get(id) || []) affected.add(child);
-
-  // A child change reaches consumers of the aggregate, without selecting
-  // the aggregate's own files or the child's siblings by containment alone.
-  const signals = new Set(affected);
-  for (const id of signals) {
-    const parent = byId.get(id).parent;
-    if (parent !== undefined) signals.add(parent);
-    for (const consumer of consumers.get(id) || []) {
-      affected.add(consumer);
-      signals.add(consumer);
+  // Expand every affected group, including groups reached through consumers.
+  // Ancestors only signal their consumers unless independently affected.
+  const signalled = new Set();
+  for (const id of affected) {
+    for (const child of children.get(id) || []) affected.add(child);
+    for (let source = id; source !== undefined && !signalled.has(source); source = byId.get(source).parent) {
+      signalled.add(source);
+      for (const consumer of consumers.get(source) || []) affected.add(consumer);
     }
   }
   for (const id of affected) for (const file of byId.get(id).files) files.add(file);

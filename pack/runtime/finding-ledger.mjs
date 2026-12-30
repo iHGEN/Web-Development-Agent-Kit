@@ -21,6 +21,10 @@ export function updateLedger(previousLedger, report, reviewKey) {
   for (const finding of report.findings) {
     const { id, file, line, symbol, title, recommendation, severity } = finding;
     const old = entries.get(id);
+    if (old?.status === "RESOLVED") {
+      if (old.file !== file) throw new Error("Resolved finding ID already belongs to another file: " + id);
+      if (!text(finding.reopening_evidence)) throw new Error("Reopening " + id + " requires new evidence.");
+    }
     // Count a local pass rejected by the reviewer once per attempted repair.
     const rejected = old?.status === "VERIFIED" && severity !== "P3";
     entries.set(id, {

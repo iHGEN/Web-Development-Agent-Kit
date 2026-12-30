@@ -5,7 +5,7 @@ import { rememberFull } from "./feature-state.mjs";
 import { updateLedger } from "./finding-ledger.mjs";
 import { startFocus, finishFocus } from "./finding-focus.mjs";
 import { refreshChunkGraph } from "./chunk-guidance.mjs";
-import { assertChunksComplete, verifiedSequence } from "./chunk-state.mjs";
+import { assertChunksComplete, verifiedSequence, isStopped } from "./chunk-state.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -17,7 +17,7 @@ import { assertSpecKitArtifactsCurrent } from "./speckit-artifacts.mjs";
 
 // Runtime and deployment inputs, not just conventional JS/TS suffixes.
 const SOURCE_EXTENSIONS = new Set([
-  ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".json", ".jsonc", ".css", ".scss",
+  ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", ".json", ".jsonc", ".css", ".scss",
   ".html", ".mdx", ".astro", ".vue", ".svelte", ".php", ".py", ".go", ".rs",
   ".java", ".kt", ".swift", ".cs", ".sql", ".yml", ".yaml", ".toml", ".sh",
   ".graphql", ".gql", ".proto", ".svg", ".xml", ".ejs", ".hbs", ".pug",
@@ -588,6 +588,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     else quality.required_checks.push(definition);
     quality.code_review = { ...quality.code_review, status: "PENDING" };
   } else if (command === "check-run") {
+    if (isStopped(job.status)) throw new Error("Resume the " + job.status + " task before executing checks.");
     const executableStatuses = ["IMPLEMENTING", "TESTING", "REVIEWING", "FIXING", "VALIDATING"];
     if (quality.required && !executableStatuses.includes(job.status)) {
       throw new Error("Approve the formal specification and plan before executing checks.");
@@ -651,6 +652,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const latest = getJob(project, args, loadJob);
       assertMutable(latest);
+      if (isStopped(latest.status)) throw new Error("Task became " + latest.status + " during the check. Discarding the result.");
       if (latest.quality.required && !executableStatuses.includes(latest.status)) {
         throw new Error("Task changed phase while npm ran; refusing to attach a stale check.");
       }

@@ -44,7 +44,10 @@ function assertRedacted(prompt) {
   }
 }
 
-async function scenario(name, { persistent = false, unsupportedReporter = false, largeDiagnostics = false, missingEvidence = null, repeatedReview = false, exhaust = false } = {}) {
+async function scenario(name, {
+  persistent = false, unsupportedReporter = false, verboseFailure = null, largeDiagnostics = false,
+  missingEvidence = null, repeatedReview = false, exhaust = false,
+} = {}) {
   const project = path.join(root, name);
   const remote = path.join(root, `${name}-remote.git`);
   const prMarker = path.join(root, `${name}-unexpected-pr`);
@@ -62,6 +65,8 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
   let runError;
   let runResult;
   const prompts = [];
+  const repairPass = unsupportedReporter || repeatedReview || missingEvidence ? 1 : verboseFailure ? 3 : 2;
+  const shouldRepair = () => !persistent && attempt >= repairPass;
   try {
     git(["init", "-b", "main"]);
     git(["config", "user.name", "Offline feedback test"]);
@@ -72,7 +77,12 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
     fs.mkdirSync(path.join(project, "tests"));
     fs.writeFileSync(sourceFile, "export const value = 1;\n");
     fs.writeFileSync(path.join(project, "tests/feature.test.mjs"),
-      `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { value } from "../src/feature.mjs";\ntest("feature behavior", () => assert.equal(value, 1, "${assertionMarker}"));\n`);
+      `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { value } from "../src/feature.mjs";\ntest(process.env.WEB_KIT_FEEDBACK_CASE || "feature behavior", () => assert.equal(value, 1, "${assertionMarker}"));\n`);
+    if (unsupportedReporter === "npm") {
+      fs.writeFileSync(path.join(project, "package.json"), JSON.stringify({
+        private: true, scripts: { test: "node --test --test-reporter=spec tests/feature.test.mjs" },
+      }));
+    }
     git(["add", "."]);
     git(["commit", "-m", "Offline passing baseline"]);
     git(["init", "--bare", remote]);
@@ -93,17 +103,23 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
         strictReviewPrompt: (_request, _selection, _paths, extra) => extra,
         codexSession: async (_codex, cwd, prompt, _sandbox, phase) => {
           prompts.push({ phase, prompt });
+          // The initial review producing initialReport already used one session.
+          if (unsupportedReporter === "npm") assert(prompts.length + 1 <= 5, "Five-session budget exceeded.");
           if (phase === "fix") {
             attempt++;
+            if (unsupportedReporter) assert.equal(attempt, 1, "A reporter mismatch must not trigger a second fixer.");
             if (attempt > 1 && !repeatedReview) {
               const previous = feedbackFrom(prompt);
               assert.equal(previous.gate, "BLOCKED");
               assert(prompt.includes(verifierMarker), "Later fixers need the verifier's diagnosis.");
               assertRedacted(prompt);
-              assert(prompt.includes(assertionMarker), "Later fixers need the actual failed assertion output.");
+              if (verboseFailure) {
+                assert.match(previous.diagnostics[0].output, /diagnostic excerpt truncated/);
+                assert(!prompt.includes(assertionMarker), "The failing assertion must be outside the display excerpt.");
+              } else assert(prompt.includes(assertionMarker), "Later fixers need the actual failed assertion output.");
               if (largeDiagnostics) assert(previous.diagnostics_omitted > 0, "Capped diagnostics must disclose omitted records.");
             }
-            if (repeatedReview || unsupportedReporter || missingEvidence || (!persistent && attempt > 1)) {
+            if (shouldRepair()) {
               fs.writeFileSync(path.join(cwd, "src/feature.mjs"), "export const value = 1;\n// Repair verified with independent diagnostic evidence.\n");
             }
             return { report: "Fixture fixer completed its scoped pass.", commands: [] };
@@ -119,6 +135,7 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
               assert.equal(previous.gate, "BLOCKED");
               assert(prompt.includes(verifierMarker));
               assertRedacted(prompt);
+              assert.equal(previous.positive_test_evidence, false);
               if (missingEvidence) {
                 assert.match(previous.evidence_gap, missingEvidence === "events" ? /no command execution events/i : /none matched a supported validation command/i);
               } else {
@@ -126,21 +143,32 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
               }
             }
             if (checks === 1) firstCandidate = cwd;
-            const reporter = unsupportedReporter && checks === 1 ? "spec" : "tap";
+            const reporter = unsupportedReporter && (checks === 1 || exhaust) ? "spec" : "tap";
+            const useNpm = unsupportedReporter === "npm" && reporter === "spec";
             const args = ["--test", `--test-reporter=${reporter}`, "tests/feature.test.mjs"];
-            const result = spawnSync(process.execPath, args, { cwd, encoding: "utf8", windowsHide: true, timeout: 10000 });
+            const testCase = verboseFailure === "different" && checks === 2 ? "service-availability" : "rate-limit";
+            const result = spawnSync(useNpm ? "npm" : process.execPath, useNpm ? ["test"] : args, {
+              cwd, encoding: "utf8", windowsHide: true, timeout: 10000, shell: useNpm && process.platform === "win32",
+              env: { ...process.env, WEB_KIT_FEEDBACK_CASE: verboseFailure ? testCase : "",
+                npm_config_offline: "true", npm_config_update_notifier: "false" },
+            });
             assert.ifError(result.error);
-            assert.equal(result.status, repeatedReview || unsupportedReporter || missingEvidence || (!persistent && attempt > 1) ? 0 : 1);
+            assert.equal(result.status, shouldRepair() ? 0 : 1);
             if (result.status !== 0) assert(result.stdout.includes(assertionMarker), "The fixture must execute a real failing assertion.");
             const sensitiveDiagnostics = `\n${providerSecret}\n${environmentSecret}\npassword=${passwordSecret}\n`
               + JSON.stringify({ password: quotedSecrets[0], api_key: quotedSecrets[1], apiKey: quotedSecrets[2], "api-key": quotedSecrets[3] })
               + `\n"password": "${quotedSecrets[4]}"\n`
               + JSON.stringify({ password: `prefix"${quotedSecrets[5]}` })
               + "\n-----BEGIN PRIVATE KEY-----\nfixture-private-key-material\n-----END PRIVATE KEY-----\n";
+            let output = result.stdout + (result.status !== 0 ? sensitiveDiagnostics : "");
+            if (verboseFailure && result.status !== 0) {
+              assert(output.includes(testCase));
+              output = "s".repeat(2500) + "\n" + output + "\n" + "x".repeat(4000);
+            }
             const commands = [{
-              command: `cd "${cwd}" && node ${args.join(" ")}`,
+              command: `cd "${cwd}" && ${useNpm ? "npm test" : "node " + args.join(" ")}`,
               exitCode: result.status,
-              output: result.stdout + (result.status !== 0 ? sensitiveDiagnostics : ""),
+              output,
             }];
             // Model a harmless command string that mentions a credential. Its
             // summary must be redacted as well as the failed output excerpt.
@@ -188,8 +216,9 @@ async function scenario(name, { persistent = false, unsupportedReporter = false,
       assert.match(runResult, /COMPLETED LOCALLY/);
       assert.deepEqual(prompts.map(p => p.phase), unsupportedReporter || missingEvidence
         ? ["fix", "verify", "verify", "re-review"]
-        : ["fix", "verify", "fix", "verify", "re-review"]);
-      assert.equal(checks, 2);
+        : verboseFailure ? ["fix", "verify", "fix", "verify", "fix", "verify", "re-review"]
+          : ["fix", "verify", "fix", "verify", "re-review"]);
+      assert.equal(checks, verboseFailure ? 3 : 2);
       assert.match(fs.readFileSync(sourceFile, "utf8"), /Repair verified with independent diagnostic evidence/);
     }
     return { attempts: attempt, checks, prompts: prompts.length };
@@ -218,13 +247,17 @@ try {
   };
   const repaired = await scenario("repaired-from-feedback");
   const formatRecovered = await scenario("supported-reporter-recovery", { unsupportedReporter: true });
+  assert.deepEqual(await scenario("npm-reporter-recovery", { unsupportedReporter: "npm" }), { attempts: 1, checks: 2, prompts: 4 });
+  await scenario("npm-reporter-still-unsupported", { unsupportedReporter: "npm", exhaust: true });
+  await scenario("different-verbose-failures", { verboseFailure: "different" });
+  await scenario("repeated-verbose-failure", { verboseFailure: "repeat", persistent: true });
   await scenario("missing-command-events", { missingEvidence: "events" });
   await scenario("missing-recognized-checks", { missingEvidence: "checks" });
   await scenario("persistent-evidence-gap", { missingEvidence: "events", exhaust: true });
   await scenario("persistent-review", { repeatedReview: true });
   const blocked = await scenario("persistent-failure", { persistent: true, largeDiagnostics: true });
   process.stdout.write = write;
-  console.log(`Auto-fix verification feedback: PASS (real TAP failure repaired in ${repaired.attempts} passes; unsupported reporter corrected in ${formatRecovered.checks} verifications, ${formatRecovered.attempts} fixer; missing-event/check diagnostics recovered; persistent failure blocked after ${blocked.attempts}; bounded and redacted diagnostic handoff).`);
+  console.log(`Auto-fix verification feedback: PASS (real TAP failure repaired in ${repaired.attempts} passes; direct and npm-wrapped spec corrected in ${formatRecovered.checks} verifications, ${formatRecovered.attempts} fixer; distinct verbose failures reached pass 3; missing-event/check diagnostics recovered; persistent failure blocked after ${blocked.attempts}; bounded and redacted diagnostic handoff).`);
 } finally {
   process.stdout.write = write;
   if (previousSecret === undefined) delete process.env.WEB_KIT_FEEDBACK_TEST_API_KEY;

@@ -164,6 +164,34 @@ usageTurn("t11", 10000, 400, "other-session", "unrelated");
 usageTurn("t12", 10100, 500, "other-session", "unrelated");
 expectTokens(jobFile, 224, 27);
 
+// No source edits or inferred cycles while testing. Real counters must still
+// stop the next chunk, even if the provider replays its final callback.
+const testingJobFile = path.join(jobsDir, "TASK-TESTING.json");
+const testing = (command, ...args) => JSON.parse(run(process.execPath, [
+  progress, command, "--task-id", "TASK-TESTING", ...args
+], { cwd: project }).stdout);
+testing("start", "--classification", "SMALL", "--local-only", "--token-budget", "100");
+testing("chunk-plan", "--chunks", JSON.stringify([
+  { id: "index", goal: "Test index", files: ["src/index.js"], check: "test" }
+]));
+testing("update", "--status", "TESTING");
+usageEnv.WEB_KIT_SUPERVISOR_ID = "bridge-testing-smoke";
+usageTurn("start", 100, 10, "testing-session");
+expectTokens(testingJobFile, 0, 0);
+usageTurn("finish", 300, 30, "testing-session");
+usageTurn("finish", 300, 30, "testing-session");
+expectTokens(testingJobFile, 200, 20);
+assert(readJson(testingJobFile).metrics.ai_cycles === 0, "provider invented a testing cycle");
+assert(testing("chunk-next").action === "STOP", "testing usage did not stop the next chunk");
+testing("update", "--status", "IMPLEMENTING", "--token-budget", "500");
+usageTurn("next", 310, 31, "testing-session");
+expectTokens(testingJobFile, 210, 21);
+assert(readJson(testingJobFile).metrics.ai_cycles === 1, "implementation cycle missing or repeated");
+testing("cycle", "--kind", "testing", "--input-tokens", "6");
+usageTurn("manual", 320, 33, "testing-session");
+expectTokens(testingJobFile, 220, 23);
+assert(readJson(testingJobFile).metrics.ai_cycles === 2, "manual cycle counted twice");
+
 // Claude status-line bridge follows the same automatic implementation/prose behavior.
 run(process.execPath, [
   progress, "start", "--task-id", "TASK-CLAUDE", "--classification", "SMALL",

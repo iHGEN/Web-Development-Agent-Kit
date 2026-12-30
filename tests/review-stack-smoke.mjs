@@ -100,10 +100,21 @@ try {
   assert.equal(pending.next.id, 2);
   const job = read(stateFile(first, "jobs"));
   const artifact = path.join(cwd(first), job.quality.code_review.report_path);
-  const approved = fs.readFileSync(artifact);
   fs.appendFileSync(artifact, "\n");
-  assert.equal(plan().next.id, 1, "A modified receipt must invalidate the parent approval.");
-  fs.writeFileSync(artifact, approved);
+  for (const status of ["OPEN", "VERIFIED"]) {
+    const quality = { ...job.quality, finding_ledger: { entries: [{ id: "FIX-1", status, severity: "P1" }] } };
+    fs.writeFileSync(stateFile(first, "jobs"), JSON.stringify({ ...job, quality }));
+    assert(plan().next.argv.includes("--incremental"), "A queued repair still needs scoped handling.");
+  }
+  fs.writeFileSync(stateFile(first, "jobs"), JSON.stringify(job));
+  const recovery = plan().next;
+  assert.equal(recovery.id, 1, "A modified receipt must invalidate the parent approval.");
+  assert(recovery.argv.includes("--reuse-current"), "Invalid full evidence must schedule full revalidation.");
+  const [bin, ...args] = recovery.argv;
+  const renewed = JSON.parse(run(main, bin, args));
+  assert.equal(renewed.verdict, "READY TO OPEN PR");
+  assert.notEqual(renewed.run_id, job.quality.review_attempt.run_id);
+  assert.equal(plan().next.id, 2, "The suggested command must release the child without restoring the old artifact.");
   const source = path.join(cwd(first), "src/feature.js");
   const bytes = fs.readFileSync(source);
   fs.appendFileSync(source, "// changed parent\n");

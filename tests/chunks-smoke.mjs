@@ -74,6 +74,64 @@ try {
   assert.equal(work("chunk-next").action, "DONE");
   fail(/immutable/, "chunk-verify", "--id", "c");
 
+  task = "PAUSE";
+  work("start", "--classification", "SMALL", "--local-only");
+  plan([chunks[0]]);
+  work("update", "--status", "IMPLEMENTING");
+  for (const status of ["CANCELLED", "FAILED", "BLOCKED", "WAITING_USER", "WAITING_EXTERNAL"]) {
+    work("update", "--status", status, "--next", "Pause for " + status);
+    const packet = work("chunk-next");
+    assert.equal(packet.action, "STOP");
+    assert.equal(packet.reason, "Pause for " + status);
+    fail(new RegExp(status), "check-run", "--script", "test");
+  }
+  work("update", "--status", "IMPLEMENTING");
+  assert.equal(verify("a").next.action, "INTEGRATE");
+  write("integration.cjs", `require("node:fs").writeFileSync("ran", "yes");
+    require("node:child_process").execFileSync(process.execPath, [
+      ".agent-core/bin/work-progress.mjs", "update", "--task-id", "PAUSE",
+      "--status", "CANCELLED", "--next", "Cancelled during the check"
+    ]);`);
+  work("update", "--status", "CANCELLED", "--next", "Cancelled before launch");
+  assert.equal(work("chunk-next").action, "STOP");
+  fail(/CANCELLED/, "check-run", "--script", "test");
+  assert.equal(fs.existsSync(path.join(project, "ran")), false);
+  assert.equal(job(task).next_action, "Cancelled before launch");
+  work("update", "--status", "TESTING");
+  fail(/CANCELLED/, "check-run", "--script", "test");
+  assert.equal(job(task).next_action, "Cancelled during the check");
+  assert.equal(job(task).integration.status, undefined);
+  assert.equal(work("chunk-next").action, "STOP");
+  write("integration.cjs", "process.exit(0);\n");
+  work("update", "--status", "TESTING");
+  assert.equal(work("chunk-next").action, "INTEGRATE");
+  assert.equal(work("check-run", "--script", "test").status, "PASS");
+  assert.equal(work(...done).status, "DONE");
+
+  task = "TYPESCRIPT";
+  const pkg = fs.readFileSync(path.join(project, "package.json"), "utf8");
+  const scripts = JSON.parse(pkg).scripts;
+  scripts.test = "node integration.mts && node integration.cts";
+  write("package.json", JSON.stringify({ scripts }));
+  const tests = ["integration.mts", "integration.cts"];
+  for (const file of tests) write(file, "if (2 + 2 !== 4) process.exit(1);\n");
+  work("start", "--classification", "SMALL", "--local-only");
+  plan([chunks[0]]);
+  work("update", "--status", "IMPLEMENTING");
+  assert.equal(verify("a").next.action, "INTEGRATE");
+  assert.equal(work("check-run", "--script", "test").status, "PASS");
+  for (const file of tests) {
+    assert.equal(work("chunk-next").action, "VALIDATE");
+    write(file, "if (2 + 2 !== 5) process.exit(1);\n");
+    assert.equal(work("chunk-next").action, "INTEGRATE");
+    fail(/integration/, ...done);
+    assert.equal(work("check-run", "--script", "test").status, "FAIL");
+    write(file, "if (2 + 2 !== 4) process.exit(1);\n");
+    assert.equal(work("check-run", "--script", "test").status, "PASS");
+  }
+  assert.equal(work(...done).status, "DONE");
+  write("package.json", pkg);
+
   task = "LIMIT";
   work("start", "--classification", "SMALL", "--local-only", "--token-budget", "10");
   plan([chunks[0]]);

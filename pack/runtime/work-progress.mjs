@@ -10,7 +10,7 @@ import { runSpecKitImport, assertSpecKitArtifactsCurrent } from "./speckit-hando
 
 import { runChunks, budgetStop } from "./chunk-flow.mjs";
 import { chunkGuidance } from "./chunk-guidance.mjs";
-import { assertCoverage } from "./chunk-state.mjs";
+import { assertCoverage, isStopped } from "./chunk-state.mjs";
 
 const CLASSIFICATIONS = new Set(["SMALL", "MEDIUM", "LARGE"]);
 const JOB_STATUSES = new Set([
@@ -129,10 +129,13 @@ function withJobLock(file, write) {
 
 function nowIso() { return new Date().toISOString(); }
 function readJson(file, fallback = null) { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; } }
-function atomicWriteJson(file, value) {
+function atomicWriteJson(file, value, limit = Infinity) {
+  let data = JSON.stringify(value, null, 2) + "\n";
+  if (Buffer.byteLength(data) > limit) data = JSON.stringify(value) + "\n";
+  if (Buffer.byteLength(data) > limit) throw new Error("Job exceeds the review state size limit. Previous state retained.");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  fs.writeFileSync(tmp, data, "utf8");
   fs.renameSync(tmp, file);
 }
 function getArg(args, name) {
@@ -374,7 +377,7 @@ export function writeJob(project, job) {
     }
     recalculate(job);
     job.revision = revision + 1;
-    atomicWriteJson(paths.job, job);
+    atomicWriteJson(paths.job, job, 1024 * 1024);
     loadedRevisions.set(job, job.revision);
   });
   writeEfficiency(project);
@@ -549,6 +552,7 @@ function update(project, args) {
     if (normalized === "PLANNING" && !job.governance.plan_required) throw new Error("SMALL/non-plan job cannot enter PLANNING; route to implementation instead.");
     if (IMPLEMENTATION_OR_LATER.has(normalized) && job.governance.plan_required) assertPlanReady(job);
     if (normalized === "DONE" && job.final_validation.status !== "PASS") throw new Error("DONE requires final validation PASS.");
+    if (isStopped(normalized) && normalized !== job.status) job.next_action = normalized;
     job.status = normalized;
     job.current_phase = normalized;
   }
@@ -632,7 +636,8 @@ function planValidate(project, args) {
 function cycle(project, args) {
   const taskId = safeTaskId(getArg(args, "--task-id"));
   const kind = String(getArg(args, "--kind") || "").toLowerCase();
-  if (!CYCLE_KINDS.has(kind)) throw new Error(`--kind must be one of: ${[...CYCLE_KINDS].join(", ")}`);
+  const usageOnly = hasArg(args, "--usage-only");
+  if (usageOnly ? kind : !CYCLE_KINDS.has(kind)) throw new Error(`Choose --usage-only or --kind one of: ${[...CYCLE_KINDS].join(", ")}`);
   const { job } = loadJob(project, taskId);
   if (job.status === "DONE") throw new Error("DONE jobs are immutable. Reopen the job before recording more cycles.");
   if (kind === "implementation" && job.governance.plan_required) assertPlanReady(job);
@@ -653,6 +658,13 @@ function cycle(project, args) {
     }
   }
 
+  const m = job.metrics;
+  for (const [field, value] of Object.entries(reported)) m[field] += value;
+  if (usageOnly) {
+    if (!Object.keys(reported).length || actionKey || evidence.length) throw new Error("--usage-only requires telemetry without progress evidence.");
+    writeJob(project, job);
+    return job;
+  }
   if (kind === "discovery" && job.status === "QUEUED") {
     job.status = "DISCOVERING";
     job.current_phase = "DISCOVERING";
@@ -665,8 +677,6 @@ function cycle(project, args) {
   }
   if (kind === "implementation") recordImplementationAuthor(job, job.current_agent);
 
-  const m = job.metrics;
-  for (const [field, value] of Object.entries(reported)) m[field] += value;
   m.ai_cycles += 1;
   if (["planning", "routing", "prose"].includes(kind) && Number.isInteger(m.meta_work_cycles)) {
     m.meta_work_cycles += 1;
@@ -775,7 +785,8 @@ function prepareSmall(project, args) {
 function printHelp() {
   console.log(`Web Kit Work Progress\n\nCommands:\n  start --task-id <id> --classification SMALL|MEDIUM|LARGE [--title <text>] [--high-risk] [--pr-bound|--local-only|--review-only]\n  update --task-id <id> [--status IMPLEMENTING] [--agent <role>] [--implementation-total N] [--implementation-completed N]\n         [--files-changed N] [--tests-added N] [--tests-total N] [--tests-passing N] [--build PASS|FAIL]\n         [--plan-status APPROVED] [--plan-bullets N] [--plan-version N] [--review PASS|FAIL] [--final-validation PASS|FAIL]\n         [--evidence <text>]... [--next <text>] [--replan] [--handoff] [--reopen] [--pr-bound]\n  plan-validate --task-id <id> --result APPROVED|REVISE|REJECTED --validator <independent-role> --evidence <text>...\n  cycle --task-id <id> --kind discovery|planning|routing|implementation|testing|review|validation|prose [--evidence <text>]...
         [--action-key <operation-id> --outcome progress|no-progress] [--tool-calls N] [--elapsed-ms N]
-        [--input-tokens N] [--output-tokens N]\n  project-update --area <name> --progress <0..100> --evidence <text> [--status <status>] [--weight N]\n  show [--task-id <id>]
+        [--input-tokens N] [--output-tokens N]
+  cycle --task-id <id> --usage-only --input-tokens N --output-tokens N\n  project-update --area <name> --progress <0..100> --evidence <text> [--status <status>] [--weight N]\n  show [--task-id <id>]
   spec-set --task-id <id> --file <project-relative-spec.md>
   prepare-small --task-id <id> --id REQ-001 --description <text> --acceptance <criteria> --script <npm-script> [--agent <name>]
   chunk-plan --task-id <id> --chunks '<JSON array of {id,goal,files,check,depends_on?,requirements?,skills?}>' [--integration <check>]

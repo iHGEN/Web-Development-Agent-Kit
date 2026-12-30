@@ -429,7 +429,7 @@ function invokeWorkProgress(paths, job, kind, evidence, usage) {
     paths.workProgress,
     "cycle",
     "--task-id", String(job.task_id),
-    "--kind", kind,
+    ...(kind ? ["--kind", kind] : ["--usage-only"]),
     "--project", paths.project,
     ...(evidence ? ["--evidence", evidence] : []),
     ...(usage ? ["--input-tokens", String(usage.input), "--output-tokens", String(usage.output)] : []),
@@ -468,8 +468,14 @@ function recordProviderTurn(provider, sessionId, turnKey, totals = null) {
   // a baseline on the next reliable sample rather than charging for the gap.
   const monotonic = totals && (!previous || (totals.input >= previous.input && totals.output >= previous.output));
   const baseline = monotonic ? totals : previous ? { ...previous, gap: true } : null;
-  const usage = monotonic && previous && !previous.gap && !providerAlreadyRecordedCycle
-    ? tokenTotals(totals.input - previous.input, totals.output - previous.output) : null;
+  // A manual cycle can include either, both or neither token counter. Only
+  // credit the part of this provider interval that has not yet been reported.
+  const prior = observation.job_tokens;
+  const usage = monotonic && previous && !previous.gap && (prior || !providerAlreadyRecordedCycle)
+    ? tokenTotals(
+      Math.max(0, totals.input - previous.input - (prior ? job.metrics.reported_input_tokens - prior.input : 0)),
+      Math.max(0, totals.output - previous.output - (prior ? job.metrics.reported_output_tokens - prior.output : 0))
+    ) : null;
   const record = (kind, evidence = "") => invokeWorkProgress(paths, job, kind, evidence, usage);
   const repositoryChanged = Boolean(previousFingerprint && fingerprint && previousFingerprint !== fingerprint);
   const changedPaths = changedPathsSince(previousPathFingerprints, currentPathFingerprints, repositoryChanged);
@@ -546,6 +552,9 @@ function recordProviderTurn(provider, sessionId, turnKey, totals = null) {
     };
   }
 
+  // A turn can consume tokens without providing evidence of any new work.
+  // A successful cycle already stored its usage in the same job write.
+  const accounted = recorded || !usage || !(usage.input || usage.output) || record(null);
   const refreshed = active?.file ? readJson(active.file, job) : job;
   const shouldPreserveFingerprint = Boolean(repositoryChanged && attempted && !recorded);
   atomicWrite(paths.turnState, {
@@ -555,7 +564,8 @@ function recordProviderTurn(provider, sessionId, turnKey, totals = null) {
     session_id: sessionId || null,
     last_turn_key: turnKey,
     launch_id: launch,
-    token_baseline: baseline,
+    token_baseline: accounted ? baseline : previous,
+    job_tokens: accounted ? tokenTotals(refreshed?.metrics?.reported_input_tokens, refreshed?.metrics?.reported_output_tokens) : prior,
     task_id: refreshed?.task_id || jobId,
     job_ai_cycles: Number(refreshed?.metrics?.ai_cycles || currentCycles),
     repository_fingerprint: shouldPreserveFingerprint ? previousFingerprint : fingerprint,

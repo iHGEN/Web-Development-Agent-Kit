@@ -345,15 +345,25 @@ else {
 const context = JSON.parse(fs.readFileSync(contextFile, "utf8"));
 if (context.scope === "FEATURES") {
   assert(args.at(-1).includes("Review only the affected features."));
-  assert.deepEqual(context.files, ["src/feature.js", "tests/feature.test.mjs"]);
   const patch = fs.readFileSync(context.change_evidence, "utf8");
-  assert(patch.includes("src/feature.js") && !patch.includes("docs/change-evidence.md"));
+  if (mode === "repair-pairs") {
+    const expected = ["check.mjs", "dashboard.js", "inbox.js"];
+    if (context.previous_findings.some(f => f.id === "ICON")) expected.push("photo.js", "avatar.js");
+    assert.deepEqual(context.files, expected.sort());
+    for (const file of expected.filter(file => ["inbox.js", "photo.js"].includes(file))) {
+      assert(patch.includes(file));
+      assert.match(fs.readFileSync(file, "utf8"), /value = 2/);
+    }
+  } else {
+    assert.deepEqual(context.files, ["src/feature.js", "tests/feature.test.mjs"]);
+    assert(patch.includes("src/feature.js") && !patch.includes("docs/change-evidence.md"));
+  }
   assert(!context.snapshot && !context.untracked_files, "Scoped review received the whole PR inventory.");
   recordAudit({ kind: "review", pid: process.pid, run_id: runId, context_file: contextFile, change_evidence: context.change_evidence, provider, args });
   const report = {
-    summary: "Inspected the ownership test and handler.", files_reviewed: context.files,
+    summary: "Inspected the changed source and its callers.", files_reviewed: context.files,
     features_reviewed: context.affected, findings: [], verification_gaps: [],
-    prior_findings: context.previous_findings.map(({ id }) => ({ id, status: "RESOLVED", evidence: "The handler compares booking.userId with user.id." })),
+    prior_findings: context.previous_findings.map(({ id }) => ({ id, status: "RESOLVED", evidence: mode === "repair-pairs" ? "The caller now receives value 2." : "The handler compares booking.userId with user.id." })),
   };
   console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(report) } }));
   process.exit(0);

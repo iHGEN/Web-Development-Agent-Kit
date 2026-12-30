@@ -5,6 +5,8 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 
 const hash = data => createHash("sha256").update(data).digest("hex");
+const stopped = new Set(["CANCELLED", "FAILED", "BLOCKED", "WAITING_USER", "WAITING_EXTERNAL"]);
+export const isStopped = status => stopped.has(status);
 const safeId = /^[A-Za-z0-9_][A-Za-z0-9_:-]{0,79}$/;
 const list = (v, limit, valid) => Array.isArray(v) && v.length <= limit
   && new Set(v).size === v.length && v.every(x => typeof x === "string" && valid(x));

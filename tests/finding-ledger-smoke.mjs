@@ -52,7 +52,10 @@ assert.equal(nextFinding(ledger).requires_new_strategy, true, "two rejected loca
 assert.equal(nextFinding(ledger).line, 21);
 assert.throws(() => attempt(ledger, "ACCOUNT", true), /new strategy/);
 ledger = attempt(ledger, "ACCOUNT", true, "check ownership in the handler");
-ledger = updateLedger(ledger, review([urgent], [disposition("ACCOUNT", "RESOLVED")]), "review-4");
+assert.throws(() => updateLedger(ledger, review([urgent], []), "unverified"), /requires new evidence/);
+const regression = { ...urgent, reopening_evidence: "The latest change removed the room check." };
+assert.throws(() => updateLedger(ledger, review([{ ...regression, file: "photo.js" }], []), "collision"), /another file/);
+ledger = updateLedger(ledger, review([regression], [disposition("ACCOUNT", "RESOLVED")]), "review-4");
 assert.equal(nextFinding(ledger).first_review, "review-1");
 assert.equal(nextFinding(ledger).attempts, 3, "regression must preserve prior attempts");
 assert.equal(ledger.entries.length, 4);
