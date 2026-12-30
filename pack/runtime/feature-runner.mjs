@@ -4,38 +4,68 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { planImpact } from "./feature-impact.mjs";
-import { featureState, markFeatures, committedHead, coveredHead, workingVersions, advanceBaseline } from "./feature-state.mjs";
+import { featureState, markFeatures, coveredHead, workingVersions, advanceBaseline } from "./feature-state.mjs";
 import { validateFeatureReport } from "./feature-review.mjs";
 import { loadJob, writeJob } from "./work-progress.mjs";
 import { sourceDigest, invalidateReview } from "./quality-pipeline.mjs";
-import { captureReviewSnapshot, sameReviewSnapshot, storeFeatureArtifact } from "./review-contract.mjs";
+import { captureReviewSnapshot, sameReviewSnapshot, loadReviewArtifact, storeFeatureArtifact } from "./review-contract.mjs";
 import { updateLedger } from "./finding-ledger.mjs";
+
+// The full report already persists its observation point, even on failure.
+// Use it only for findings from that exact run, never as feature approval.
+function fullObservation(project, job, snapshot, repairs) {
+  const review = job.quality.code_review;
+  if (!review?.artifact_digest || !repairs.some(r => review.report_path?.endsWith("/" + r.review_key + ".json"))) return null;
+  const receipt = loadReviewArtifact(project, review.report_path, review.artifact_digest);
+  if (receipt.task_id !== job.task_id || receipt.snapshot.repository_root !== snapshot.repository_root
+    || receipt.snapshot.branch !== snapshot.branch || !Array.isArray(receipt.snapshot.publication_state)) {
+    throw new Error("Invalid repair observation.");
+  }
+  const heads = new Map(receipt.snapshot.publication_state.map(p =>
+    [p.file, p.variants || p.head_entry !== p.working_entry ? null : receipt.snapshot.head]));
+  return { run: receipt.run_id, versions: new Map(workingVersions(receipt.snapshot)), heads };
+}
 
 function writePatch(snapshot, state, job, directory) {
   const old = (job.quality.feature_reviews || []).filter(r => state.affected.includes(r.id));
   const opts = { cwd: snapshot.repository_root, timeout: 10000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
   const previous = coveredHead(old[0]);
-  const baseline = old.length === state.affected.length && /^[a-f0-9]{40,64}$/.test(previous)
-    && old.every(r => coveredHead(r) === previous) && spawnSync("git", ["merge-base", "--is-ancestor", previous, "HEAD"], opts).status === 0
+  const usable = head => /^[a-f0-9]{40,64}$/.test(head)
+    && spawnSync("git", ["merge-base", "--is-ancestor", head, "HEAD"], opts).status === 0;
+  const baseline = old.length === state.affected.length && old.every(r => coveredHead(r) === previous) && usable(previous)
     ? previous : snapshot.merge_base;
-  const changed = new Set([...snapshot.files, ...state.selected]);
+  const changed = new Set(snapshot.files);
   const paths = state.files.filter(file => changed.has(file));
   const divergent = snapshot.publication_state.some(p => (p.variants || p.head_entry !== p.working_entry) && paths.includes(p.file));
   // A single diff to the working tree can hide staged or committed versions.
-  const comparisons = divergent ? [
-    ["Committed", baseline, "HEAD"],
-    ["Staged", "--cached", "HEAD"], ["Unstaged"],
-  ] : [["Changes", baseline]];
   const parts = [];
   let bytes = 0;
-  for (const [label, ...args] of comparisons) {
+  function append(label, args, files) {
     const patch = spawnSync("git", ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-      "--no-color", ...args, "--", ...paths], opts);
+      "--no-color", ...args, "--", ...files], opts);
     if (patch.error || patch.status !== 0) throw new Error("Cannot capture the scoped patch.");
-    if (comparisons.length > 1) parts.push(Buffer.from("\n" + label + " changes\n"));
+    if (label) parts.push(Buffer.from("\n" + label + " changes\n"));
     bytes += patch.stdout.length;
     if (bytes > opts.maxBuffer) throw new Error("Scoped patch exceeds the evidence size limit.");
     parts.push(patch.stdout);
+  }
+  if (divergent) {
+    append("Committed", [baseline, "HEAD"], paths);
+    append("Staged", ["--cached", "HEAD"], paths);
+    append("Unstaged", [], paths);
+  } else if (paths.length) append(null, [baseline], paths);
+  const groups = new Map();
+  for (const [file, head] of state.reverted) {
+    if (!groups.has(head)) groups.set(head, []);
+    groups.get(head).push(file);
+  }
+  for (const [head, files] of groups) {
+    if (!usable(head)) return null;
+    const diff = spawnSync("git", ["--literal-pathspecs", "diff", "--no-renames", "--name-only", "-z", head, "HEAD", "--", ...files], opts);
+    if (diff.status !== 0) return null;
+    const shown = new Set(diff.stdout.toString().split("\0"));
+    if (!files.every(file => shown.has(file))) return null;
+    append("Reverted", [head, "HEAD"], files);
   }
   const file = path.join(directory, "fix.patch");
   fs.writeFileSync(file, Buffer.concat(parts), { mode: 0o600, flag: "wx" });
@@ -64,10 +94,17 @@ export async function runFeatureReview(project, options, invoke) {
   // A defect may be reported in an unchanged consumer. Keep each repair's
   // callers attached only to its own edited inputs, including that consumer.
   const repairLinks = [];
+  const observedReverts = new Map();
   if (options.repairs?.length) {
     fixes = [];
+    const observation = fullObservation(project, job, snapshot, options.repairs);
     for (const repair of options.repairs) {
-      const edited = repair.files.filter(file => changed.has(file));
+      const observed = observation && observation.run === repair.review_key;
+      const edited = repair.files.filter(file => observed
+        ? versions.get(file) !== observation.versions.get(file) : changed.has(file));
+      if (observed) for (const file of edited) {
+        if (!versions.has(file)) observedReverts.set(file, observation.heads.get(file));
+      }
       const roots = edited.length ? edited : repair.files.filter(file => versions.has(file));
       if (!roots.length) return { ...base, verdict: "NOT READY", action: "SELECT_FIX",
         reasons: ["Select a changed input for " + repair.id + " with --fix."] };
@@ -88,7 +125,7 @@ export async function runFeatureReview(project, options, invoke) {
     if (!fixes.length) return { ...base, verdict: "NOT READY", action: "SELECT_FIX",
       reasons: ["Select a changed input with --fix."] };
   }
-  const state = featureState(job, snapshot, fixes, dependencies, repairLinks);
+  const state = featureState(job, snapshot, fixes, dependencies, repairLinks, observedReverts);
   if (options.featureStatus) {
     const features = state.features.map(({ id, files }) => ({ id, files, status: state.progress(id) }));
     return { ...base, verdict: "FEATURE STATUS", features };
@@ -112,6 +149,9 @@ export async function runFeatureReview(project, options, invoke) {
       ? quality.requirements.filter(r => criteria.has(r.id)) : quality.requirements;
     const ledger = quality.finding_ledger?.entries || [];
     const outside = new Set([...ledger, ...known].filter(f => !files.includes(f.file)).map(f => f.id));
+    const evidence = writePatch(snapshot, state, job, directory);
+    if (!evidence) return { ...base, affected, files, verdict: "VERIFICATION BLOCKED",
+      reasons: ["Cannot recover the previous version of reverted inputs: " + [...state.reverted.keys()].join(", ")] };
     const context = {
       ...base, files, affected, original_intent: job.title,
       repository_root: snapshot.repository_root, project_root: project,
@@ -121,13 +161,13 @@ export async function runFeatureReview(project, options, invoke) {
       requirements: requirements.map(({ id, description, acceptance }) => ({ id, description, acceptance })),
       executed_checks: quality.checks.filter(c => c.source_digest === snapshot.source_digest && c.change_digest === snapshot.change_digest)
         .map(({ script, status, exit_code }) => ({ script, status, exit_code })),
-      change_evidence: writePatch(snapshot, state, job, directory),
+      change_evidence: evidence,
       deleted_files: files.filter(file => !state.version(file)),
     };
     fs.writeFileSync(contextFile, JSON.stringify(context), { mode: 0o600, flag: "wx" });
     const { report, provenance } = await invoke(contextFile, snapshot.repository_root, runId);
     const after = captureReviewSnapshot(project, job, sourceDigest);
-    const current = featureState(job, after, fixes, dependencies, repairLinks);
+    const current = featureState(job, after, fixes, dependencies, repairLinks, observedReverts);
     if (!sameReviewSnapshot(snapshot, after, true) || JSON.stringify(affected) !== JSON.stringify(current.affected)
       || before.some((key, i) => key !== current.digest(affected[i]))) {
       throw new Error("Source or feature dependencies changed during scoped review.");
@@ -145,12 +185,11 @@ export async function runFeatureReview(project, options, invoke) {
     };
     // A downstream defect must not reopen a provider that passed inspection.
     // Incomplete coverage cannot certify even the seemingly clean subset.
-    const head = complete ? committedHead(snapshot) : undefined;
-    markFeatures(job, state, affected, complete ? "REVIEWED" : "BLOCKED", runId, head);
+    markFeatures(job, state, affected, complete ? "REVIEWED" : "BLOCKED", runId, complete);
     if (verdict === "FAIL") {
       const broken = report.findings.filter(f => f.severity !== "P3").map(f => f.file);
       const failed = planImpact(state.features, broken).affected.filter(id => selected.has(id));
-      markFeatures(job, state, failed, "FAIL", runId, head);
+      markFeatures(job, state, failed, "FAIL", runId, complete);
     }
     // A partial report must never be imported as a full PR approval.
     if (verdict !== "PASS") invalidateReview(job);

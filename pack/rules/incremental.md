@@ -57,6 +57,8 @@ Checkpoints belong to the task. `REVIEWED` records the exact inputs last inspect
 
 When the file named in a finding changes, use `--depends-on` for its callers and tests, including ones you edited. If the finding names an unchanged caller and you repaired its provider, pass that provider with `--depends-on`. On resume, `--incremental` keeps each finding paired with its own inputs.
 
-Static import discovery combines the committed, staged and working versions. A scoped review advances the comparison point only for files it covered. After an incomplete review, the next patch still shows the removed lines. Other edits and reversions stay visible. Scoped reports are saved under `.agent-core/state/feature-reviews/` separately from PR approvals.
+After a failed full review, Web Kit uses the file versions recorded in that review to identify which repair inputs changed. This grants no approval. Static import discovery combines the committed, staged and working versions.
+
+A scoped review advances the comparison point only for files it covered. An unrelated local edit leaves a reviewed feature's comparison commit intact. After an incomplete review, the retry still shows the removed lines. If a file leaves the diff and its earlier version cannot be recovered, scoped verification stops and identifies the gap. Scoped reports are saved under `.agent-core/state/feature-reviews/` separately from PR approvals.
 
 Aliases, computed imports, runtime registration, service contracts and other languages need explicit links. Use `--depends-on <caller-path>` for additional callers and tests. A failed inventory or unsafe path blocks scoped review. Never widen a repair to the whole PR automatically. See [the review routes](pre-pr-review.md#2-choose-the-review-scope).

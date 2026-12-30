@@ -187,6 +187,54 @@ try {
   const features = review(0, "--feature-status").features;
   for (const file of callers) assert.equal(features.find(f => f.files.includes(file)).status, "STALE");
   assert.deepEqual((await check(["inbox.js"])).files, callers);
+
+  // Start from a failed full review. Both files are in the PR, but only
+  // the provider changes after the reviewer reports the caller's defect.
+  work("start", "--force", "--classification", "SMALL", "--pr-bound");
+  work("requirement-add", "--id", "REQ-001", "--description", "Correct the displayed value", "--acceptance", "Dashboard shows 2.");
+  work("check-require", "--script", "test");
+  work("update", "--status", "IMPLEMENTING", "--agent", "worker");
+  git("restore", "inbox.js", "dashboard.js");
+  const full = review(4, "--incremental");
+  assert.equal(full.verdict, "NOT READY");
+  assert.equal(full.next.id, "VIEW");
+  assert.equal(quality().code_review.status, "FAIL");
+  assert.equal(quality().feature_reviews?.length ?? 0, 0, "Observing the files cannot grant approval.");
+  value("inbox.js", 2);
+  assert.equal(record("VIEW", "inbox.js").action, "REVIEW_FIXES");
+  const artifact = path.join(project, quality().code_review.report_path);
+  const original = fs.readFileSync(artifact);
+  fs.appendFileSync(artifact, "\n");
+  const invalid = review(4, "--incremental");
+  assert.equal(invalid.verdict, "VERIFICATION BLOCKED");
+  assert.match(invalid.reasons[0], /evidence was modified/);
+  assert.equal(quality().feature_links?.length ?? 0, 0);
+  fs.writeFileSync(artifact, original);
+  assert.deepEqual(review(0, "--incremental").files, callers);
+  assert.deepEqual(quality().feature_links, [["inbox.js", "dashboard.js"]]);
+  assert.equal(quality().finding_ledger.entries[0].status, "RESOLVED");
+  assert.notEqual(quality().code_review.status, "PASS");
+  value("inbox.js", 3);
+  run(process.execPath, ["check.mjs"], 1);
+  const afterFull = review(0, "--feature-status").features;
+  for (const file of callers) assert.equal(afterFull.find(f => f.files.includes(file)).status, "STALE");
+  assert.deepEqual((await check(["inbox.js"])).files, callers);
+
+  // A committed revert can also be the fix. The failed review observed
+  // the removed code even though the provider has now left the PR diff.
+  work("start", "--force", "--classification", "SMALL", "--pr-bound");
+  work("requirement-add", "--id", "REQ-001", "--description", "Use the fallback", "--acceptance", "Dashboard shows 2.");
+  work("check-require", "--script", "test");
+  work("update", "--status", "IMPLEMENTING", "--agent", "worker");
+  git("restore", "inbox.js");
+  put("dashboard.js", 'const name = "inbox"; export const value = (await import("./" + name + ".js")).value || 2;\n');
+  git("commit", "-qam", "use the dashboard fallback");
+  assert.equal(review(4, "--incremental").next.id, "VIEW");
+  git("restore", "--source", "main", "inbox.js");
+  git("commit", "-qam", "restore the provider default");
+  assert.equal(record("VIEW", "inbox.js").action, "REVIEW_FIXES");
+  assert.deepEqual(review(0, "--incremental").files, callers);
+  assert.deepEqual(quality().feature_links, [["inbox.js", "dashboard.js"]]);
   console.log("Scoped repairs passed (unchanged callers, separate links, Git versions, resume, ID ownership).");
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

@@ -352,7 +352,9 @@ if (context.scope === "FEATURES") {
     assert.deepEqual(context.files, expected.sort());
     for (const file of expected.filter(file => ["inbox.js", "photo.js"].includes(file))) {
       assert(patch.includes(file));
-      assert.match(fs.readFileSync(file, "utf8"), /value = 2/);
+      if (file === "inbox.js" && fs.readFileSync("dashboard.js", "utf8").includes("|| 2")) {
+        assert.match(patch, /-export const value = 1;\r?\n\+export const value = 0;/);
+      } else assert.match(fs.readFileSync(file, "utf8"), /value = 2/);
     }
   } else {
     assert.deepEqual(context.files, ["src/feature.js", "tests/feature.test.mjs"]);
@@ -380,6 +382,24 @@ assert.equal(path.basename(context.change_evidence), "changes.patch");
 const changeEvidence = fs.readFileSync(context.change_evidence, "utf8");
 const sectionOrder = ["committed", "staged", "unstaged"].map(name => changeEvidence.indexOf(`\n# SECTION ${name}\n`));
 assert(sectionOrder.every((offset, index) => offset >= 0 && (index === 0 || offset > sectionOrder[index - 1])), "Complete ordered diff sections are missing.");
+if (mode === "repair-pairs") {
+  assert(changeEvidence.includes("dashboard.js") && changeEvidence.includes("inbox.js"));
+  assert.match(fs.readFileSync("inbox.js", "utf8"), /value = 1/);
+  const report = {
+    schema_version: 1, summary: "Dashboard displays the wrong value.", files_reviewed: context.snapshot.files,
+    requirements: context.requirements.map(({ id }) => ({ id, status: "FAIL", evidence: "The displayed value is 1." })),
+    scenarios: context.requirements.flatMap(({ id }) => ["normal", "negative", "integration"].map(kind => ({
+      requirement_id: id, kind, status: "FAIL", scenario: "Load the inbox value", expected: "2", observed: "1",
+      evidence: "The dashboard exports the value from inbox.js.",
+    }))),
+    boundaries: [{ name: "Inbox to dashboard", status: "REVIEWED", files: ["inbox.js", "dashboard.js"], evidence: "Traced the dynamic import." }],
+    findings: [{ id: "VIEW", severity: "P2", file: "dashboard.js", line: 1, title: "Incorrect value",
+      trigger: "Render dashboard", impact: "Wrong value displayed", evidence: "Observed 1", recommendation: "Return 2." }],
+    prior_findings: [], verification_gaps: [],
+  };
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(report) } }));
+  process.exit(0);
+}
 assert(changeEvidence.includes(`diff --git a/${repositoryPath("src/feature.js")} b/${repositoryPath("src/feature.js")}`), "The actual source change is missing from the diff evidence.");
 if (process.platform !== "win32") {
   assert.equal(fs.statSync(path.dirname(contextFile)).mode & 0o777, 0o700);

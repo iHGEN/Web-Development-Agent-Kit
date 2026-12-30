@@ -23,7 +23,7 @@ function declared(job, snapshot) {
   }));
 }
 
-export function featureState(job, snapshot, roots = [], callers = [], repairLinks = []) {
+export function featureState(job, snapshot, roots = [], callers = [], repairLinks = [], observedReverts = new Map()) {
   const definitions = declared(job, snapshot);
   const byId = new Map(), owners = new Map();
   const add = ({ id, files, parent, depends_on = [], requirements }) => {
@@ -39,8 +39,12 @@ export function featureState(job, snapshot, roots = [], callers = [], repairLink
   definitions.forEach(add);
   // Paths that left the diff (for example a committed revert) still need
   // comparison against the previously reviewed version.
-  const files = new Set([...snapshot.files, ...(job.quality.feature_baseline || []).map(([file]) => file)]);
+  const current = new Set(snapshot.files);
+  const files = new Set([...current, ...(job.quality.feature_baseline || []).map(([file]) => file), ...observedReverts.keys()]);
   const variants = new Map(snapshot.publication_state.filter(p => p.variants).map(p => [p.file, p.variants]));
+  const uncommitted = new Set(snapshot.publication_state
+    .filter(p => p.variants || p.head_entry !== p.working_entry).map(p => p.file));
+  const committedHead = id => byId.get(id).files.some(file => uncommitted.has(file)) ? null : snapshot.head;
   const selected = [...new Set(roots.flatMap(root => {
     if (files.has(root)) return [root];
     const candidates = byId.get(root)?.files.filter(file => files.has(file));
@@ -120,6 +124,14 @@ export function featureState(job, snapshot, roots = [], callers = [], repairLink
     return key;
   }
   const records = new Map((job.quality.feature_reviews || []).map(r => [r.id, r]));
+  // Reverted inputs have left the PR diff. Each needs its own comparison
+  // point, even if other selected features were checked at different commits.
+  const reverted = new Map(observedReverts);
+  for (const file of impact.files) {
+    if (!files.has(file) || current.has(file) || reverted.has(file)) continue;
+    const heads = new Set(owners.get(file).map(id => coveredHead(records.get(id))).filter(Boolean));
+    reverted.set(file, heads.size === 1 ? [...heads][0] : null);
+  }
   function status(id) {
     if (job.quality.known_findings?.some(f => f.severity !== "P3" && byId.get(id).files.includes(f.file))) return "FAIL";
     const entry = records.get(id);
@@ -136,7 +148,7 @@ export function featureState(job, snapshot, roots = [], callers = [], repairLink
     for (const problem of ["FAIL", "BLOCKED", "STALE"]) if (states.includes(problem)) return problem;
     return states.every(value => value === states[0]) ? states[0] : "PARTIAL";
   }
-  return { ...impact, selected, features, digest, status, progress, version, links: [...links.values()] };
+  return { ...impact, selected, features, digest, status, progress, version, committedHead, reverted, links: [...links.values()] };
 }
 
 // Older records stored the attempted HEAD even when coverage was incomplete.
@@ -144,12 +156,12 @@ export function coveredHead(record) {
   return record?.covered_head ?? (record?.status === "REVIEWED" ? record.head ?? null : null);
 }
 
-export function markFeatures(job, state, ids, status, runId, head) {
+export function markFeatures(job, state, ids, status, runId, complete) {
   const records = new Map((job.quality.feature_reviews || []).map(r => [r.id, r]));
   for (const id of ids) {
-    // Undefined means incomplete coverage. Null means the covered input
-    // had uncommitted changes and needs a diff from the merge base.
-    const covered_head = head === undefined ? coveredHead(records.get(id)) : head;
+    // Only this feature's local edits affect its patch baseline. A blocked
+    // inspection keeps the last covered revision for a retry.
+    const covered_head = complete ? state.committedHead(id) : coveredHead(records.get(id));
     records.set(id, { id, digest: state.digest(id), status, run_id: runId, covered_head });
   }
   job.quality.feature_reviews = [...records.values()];
@@ -163,7 +175,7 @@ export function rememberFull(job, snapshot, report, runId) {
   try {
     const state = featureState(job, snapshot);
     const ids = state.features.filter(f => f.files.length && f.files.every(file => covered.has(file))).map(f => f.id);
-    markFeatures(job, state, ids, "REVIEWED", runId, committedHead(snapshot));
+    markFeatures(job, state, ids, "REVIEWED", runId, true);
     job.quality.feature_baseline = workingVersions(snapshot);
     delete job.quality.feature_pending;
   } catch {
@@ -171,10 +183,6 @@ export function rememberFull(job, snapshot, report, runId) {
     delete job.quality.feature_baseline;
     delete job.quality.feature_pending;
   }
-}
-
-export function committedHead(snapshot) {
-  return snapshot.publication_state.every(p => !p.variants && p.head_entry === p.working_entry) ? snapshot.head : null;
 }
 
 export function workingVersions(snapshot) {

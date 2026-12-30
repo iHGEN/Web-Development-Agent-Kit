@@ -48,11 +48,13 @@ function artifactPath(project, relative, create = false) {
   return safeStatePath(project, relative, create);
 }
 
-export function loadReviewArtifact(project, relative) {
+export function loadReviewArtifact(project, relative, expectedHash = null) {
   const file = artifactPath(project, relative);
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.size > MAX_ARTIFACT) throw new Error("Review artifact is not a bounded regular file.");
-  return JSON.parse(fs.readFileSync(file, "utf8"));
+  const data = fs.readFileSync(file);
+  if (expectedHash && hash(data) !== expectedHash) throw new Error("Stored review evidence was modified.");
+  return JSON.parse(data);
 }
 
 export function reviewArtifactDigest(project, relative) {

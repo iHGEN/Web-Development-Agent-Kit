@@ -127,11 +127,14 @@ assert(other.metrics.ai_cycles === 0, "unrelated active job received cycles from
 const usageEnv = { ...codexEnv, CODEX_HOME: path.join(project, ".agent-core/state/test-codex-home") };
 const sessionsDir = path.join(usageEnv.CODEX_HOME, "sessions");
 fs.mkdirSync(sessionsDir, { recursive: true });
-function usageTurn(turn, input, output, session = "bridge-smoke-thread", fileId = session) {
+function writeUsageSample(fileId, input, output) {
   const info = { model_context_window: 100000, last_token_usage: { input_tokens: 22222 },
     total_token_usage: { input_tokens: input, cached_input_tokens: 100, output_tokens: output } };
   fs.writeFileSync(path.join(sessionsDir, "rollout-" + fileId + ".jsonl"),
     JSON.stringify({ type: "event_msg", payload: { type: "token_count", info } }) + "\n");
+}
+function usageTurn(turn, input, output, session = "bridge-smoke-thread", fileId = session) {
+  writeUsageSample(fileId, input, output);
   run(process.execPath, [bridge, "codex-notify", JSON.stringify({
     type: "agent-turn-complete", "turn-id": turn, "thread-id": session, "last-assistant-message": "fixed"
   })], { cwd: project, env: usageEnv });
@@ -593,6 +596,119 @@ async function delayedBoundary(label, env, sessionId, stageNextTurn) {
     assert(fs.existsSync(release + ".observed"), label + ": original notification timed out before the test released it");
   }
 }
+// The old turn's cumulative sample belongs to the old job, even if the user
+// replaces it or completes another turn while the notification hook waits.
+for (const order of ["release-first", "replace-first", "overtake"]) {
+  const session = randomUUID();
+  startTesting("TESTING", "--force");
+  usageTurn("start", 100, 10, session);
+  writeUsageSample(session, 300, 30);
+  const newer = await delayedBoundary(order, usageEnv, session, () => {
+    if (order === "release-first") return;
+    startTesting("IMPLEMENTING", "--force");
+    expectTokens(testingJobFile, 0, 0);
+    if (order !== "overtake") return;
+    usageTurn("newer", 310, 31, session);
+    expectTokens(testingJobFile, 10, 1);
+    return snapshot([testingJobFile, ...["turns", "telemetry"].map(dir =>
+      path.join(guardedState, dir, usageEnv.WEB_KIT_SUPERVISOR_ID + ".json"))]);
+  });
+  if (order === "release-first") {
+    expectTokens(testingJobFile, 200, 20);
+    startTesting("IMPLEMENTING", "--force");
+  }
+  if (newer) assertUnchanged(newer, "delayed notification overwrote a newer sample");
+  else expectTokens(testingJobFile, 0, 0);
+  assert(testing("chunk-next").action === "WORK", order + ": delayed hook stopped replacement");
+  usageTurn("newer", 310, 31, session);
+  expectTokens(testingJobFile, 10, 1);
+  assert(testing("chunk-next").action === "WORK", order + ": incorrect replacement budget");
+  usageTurn("latest", 320, 32, session);
+  expectTokens(testingJobFile, 20, 2);
+}
+
+// Even an unassigned callback may be overtaken by the very first job.
+const freshRoot = path.join(delayedHookDir, "fresh");
+fs.cpSync(path.dirname(progress), path.join(freshRoot, ".agent-core/bin"), { recursive: true });
+const freshEnv = { ...usageEnv, WEB_KIT_PROJECT_ROOT: freshRoot, WEB_KIT_SUPERVISOR_ID: randomUUID() };
+const freshSession = randomUUID();
+writeUsageSample(freshSession, 100, 10);
+const firstJob = await delayedBoundary("before-first-job", freshEnv, freshSession, () => {
+  run(process.execPath, [progress, "start", "--local-only", "--task-id", "FIRST"], { cwd: freshRoot });
+  writeUsageSample(freshSession, 110, 11);
+  run(process.execPath, [bridge, "codex-notify", completedTurn(freshSession, "First job")], { cwd: freshRoot, env: freshEnv });
+  return snapshot(["turns", "telemetry"].map(dir => path.join(freshRoot, ".agent-core/state/context-rollover",
+    dir, freshEnv.WEB_KIT_SUPERVISOR_ID + ".json")));
+});
+assertUnchanged(firstJob, "an unassigned notification replaced a newer job sample");
+
+// The first reliable sample can still be inside its hook when the next
+// sample arrives. It is the baseline, including after a missing reading.
+for (const afterGap of [false, true]) {
+  const session = randomUUID();
+  startTesting("TESTING", "--force");
+  if (afterGap) {
+    usageTurn("initial", 50, 5, session);
+    usageTurn("missing", 70, undefined, session);
+  }
+  writeUsageSample(session, 100, 10);
+  await delayedBoundary("baseline-" + afterGap, usageEnv, session, () => usageTurn("second", 110, 11, session));
+  expectTokens(testingJobFile, 10, 1);
+  usageTurn("third", 120, 12, session);
+  expectTokens(testingJobFile, 20, 2);
+}
+
+// Pause inside the first post-hook usage write. Let the second process either
+// reach the lock wait or finish completely before unblocking the first one.
+const overlapSession = randomUUID();
+const pauseCycle = path.join(delayedHookDir, "pause-cycle.cjs");
+const writing = pauseCycle + ".writing", waiting = pauseCycle + ".waiting";
+fs.writeFileSync(pauseCycle, `
+  const fs = require("node:fs");
+  const notify = () => fs.writeFileSync(__filename + ".waiting", "");
+  if (process.argv[2] === "cycle" && process.env.BRIDGE_FIRST) {
+    fs.writeFileSync(__filename + ".writing", "");
+    const deadline = Date.now() + 10000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    while (!fs.existsSync(__filename + ".waiting") && Date.now() < deadline) Atomics.wait(wait, 0, 0, 10);
+  } else if (process.argv[2] === "codex-notify" && !process.env.BRIDGE_FIRST) {
+    const wait = Atomics.wait;
+    Atomics.wait = (...args) => { notify(); return wait(...args); };
+    process.once("exit", notify);
+  }
+`);
+startTesting("TESTING", "--force");
+usageTurn("start", 100, 10, overlapSession);
+writeUsageSample(overlapSession, 110, 11);
+const overlapEnv = { ...usageEnv, NODE_OPTIONS: '--require="' + pauseCycle.replaceAll("\\", "/") + '"',
+  WEB_KIT_ORIGINAL_CODEX_NOTIFY_B64: Buffer.from(JSON.stringify([process.execPath, "-e", ""])).toString("base64") };
+const firstWrite = spawn(process.execPath, [bridge, "codex-notify", completedTurn(overlapSession, "first")],
+  { cwd: project, env: { ...overlapEnv, BRIDGE_FIRST: "1" }, timeout: 20000 });
+const firstExit = new Promise(resolve => firstWrite.once("close", resolve));
+try {
+  const deadline = Date.now() + 10000;
+  while (!fs.existsSync(writing) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert(fs.existsSync(writing), "first provider write did not reach cycle");
+  writeUsageSample(overlapSession, 120, 12);
+  run(process.execPath, [bridge, "codex-notify", completedTurn(overlapSession, "second")], { cwd: project, env: overlapEnv });
+} finally {
+  fs.writeFileSync(waiting, "");
+  assert(await firstExit === 0, "first provider callback failed");
+}
+expectTokens(testingJobFile, 20, 2);
+usageTurn("third", 130, 13, overlapSession);
+expectTokens(testingJobFile, 30, 3);
+
+// Only the unreported remainder of a manually recorded interval is automatic.
+const manualSession = randomUUID();
+startTesting("IMPLEMENTING", "--force");
+usageTurn("start", 100, 10, manualSession);
+writeUsageSample(manualSession, 110, 11);
+await delayedBoundary("manual-cycle", usageEnv, manualSession, () =>
+  testing("cycle", "--kind", "testing", "--input-tokens", "6"));
+expectTokens(testingJobFile, 10, 1);
+assert(readJson(testingJobFile).metrics.ai_cycles === 1, "manual cycle during notification counted twice");
+
 const delayedFailures = [];
 function rejectDelayedTransition(label) {
   if (!fs.existsSync(delayedRequestFile)) return;

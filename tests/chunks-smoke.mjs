@@ -73,6 +73,13 @@ try {
   assert.equal(work(...done).status, "DONE");
   assert.equal(work("chunk-next").action, "DONE");
   fail(/immutable/, "chunk-verify", "--id", "c");
+  write("a.cjs", "process.exit(0); // changed after completion\n");
+  const fixing = work("update", "--reopen", "--status", "FIXING", "--next", "Inspect a before retesting").next_chunk;
+  assert.equal(fixing.verified, 1, "Only the independent chunk remains verified.");
+  const custom = work("show").job;
+  assert.equal(custom.implementation.completed, fixing.verified);
+  assert.equal(custom.implementation.active, "a");
+  assert.equal(custom.next_action, "Inspect a before retesting");
 
   task = "PAUSE";
   work("start", "--classification", "SMALL", "--local-only");
@@ -127,6 +134,24 @@ try {
   assert.equal(work("chunk-next").action, "VALIDATE");
   assert.match(work("show").job.next_action, /Validate acceptance/);
   assert.equal(work(...done).status, "DONE");
+
+  write("a.cjs", "process.exit(0); // reopened input\n");
+  const reopened = work("update", "--reopen", "--status", "IMPLEMENTING").next_chunk;
+  assert.equal(reopened.action, "WORK");
+  assert.equal(reopened.verified, 0);
+  assert.equal(reopened.id, "a");
+  const saved = work("show").job;
+  assert.equal(saved.next_action, "WORK a Test a");
+  assert.equal(saved.implementation.completed, reopened.verified);
+  assert.equal(saved.implementation.total, reopened.total);
+  assert.equal(saved.implementation.active, reopened.id);
+  assert.deepEqual(work("chunk-next"), reopened);
+  fail(/current chunk/, ...done);
+  assert.equal(verify("a").next.action, "INTEGRATE");
+  assert.equal(work("check-run", "--script", "test").status, "PASS");
+  assert.equal(work(...done).status, "DONE");
+  assert.equal(work("update", "--reopen", "--status", "VALIDATING").next_chunk.action, "VALIDATE");
+  assert.match(work("show").job.next_action, /Validate acceptance/);
 
   // Returning to planning must remain possible when the old inputs cannot
   // be inspected until the plan is replaced.

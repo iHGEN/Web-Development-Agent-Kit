@@ -701,14 +701,19 @@ function redactedVerificationText(value) {
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[REDACTED]@");
 }
 
-// Ignore TAP timing noise and the temporary checkout path on each attempt.
 function normalizeVerificationText(value, candidate) {
   return redactedVerificationText(value).replaceAll(candidate, "<candidate>")
-    .replaceAll(candidate.replaceAll("\\", "/"), "<candidate>").replace(/^\s*#?\s*duration_ms:? .+$/gm, "");
+    .replaceAll(candidate.replaceAll("\\", "/"), "<candidate>");
 }
 
 export function verificationOutputDigest(output, candidate) {
-  return crypto.createHash("sha256").update(normalizeVerificationText(output, candidate)).digest("hex");
+  // Ignore elapsed time in Node's TAP metadata and spec result lines only.
+  // Keep numbers in test names, skip reasons and assertions, including "(5ms)".
+  const normalized = normalizeVerificationText(output, candidate)
+    .replace(/\x1b\[[\d;]*m/g, "")
+    .replace(/^([ \t]*---\r?\n[ \t]+duration_ms:|[#ℹ] duration_ms) \d+(?:\.\d+)?$/gm, "$1")
+    .replace(/^([ \t]*[✔✖﹣] .*?) \(\d+(?:\.\d+)?ms\)(?= #|$)/gm, "$1");
+  return crypto.createHash("sha256").update(normalized).digest("hex");
 }
 
 function boundedVerificationText(value, limit) {

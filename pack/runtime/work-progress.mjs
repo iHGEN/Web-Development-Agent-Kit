@@ -568,7 +568,7 @@ function update(project, args) {
   }
   const next = getArg(args, "--next");
   let resumedChunk;
-  if (wasStopped && !isStopped(job.status)) {
+  if ((wasStopped || reopening) && !isStopped(job.status)) {
     // Replanning must remain possible even if the old inputs are unusable.
     if (job.chunks && IMPLEMENTATION_OR_LATER.has(job.status)) resumedChunk = refreshChunkProgress(project, job);
     else job.next_action = job.status;

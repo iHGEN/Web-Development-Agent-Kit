@@ -20,11 +20,12 @@ const features = [
   { id: "inbox", files: ["inbox.js"], depends_on: ["name"] },
   { id: "dashboard", files: ["dashboard.js"] }, // discovered from the import
 ];
-let calls = 0, patch;
-const check = async (fix, during, findings = [], gaps = []) => runFeatureReview(project, { ...options, fixes: fix ? [fix] : [] }, async file => {
+let calls = 0, patch, deleted;
+const check = async (fix, during, findings = [], gaps = []) => runFeatureReview(project, { ...options, fixes: fix ? [fix].flat() : [] }, async file => {
   const context = JSON.parse(fs.readFileSync(file));
   calls++;
   patch = fs.readFileSync(context.change_evidence, "utf8");
+  deleted = context.deleted_files;
   during?.();
   return { provenance: { provider: "codex" }, report: {
     summary: "Inspected these files.", files_reviewed: context.files, features_reviewed: context.affected,
@@ -51,7 +52,7 @@ try {
   git("switch", "-qc", "topic");
   work("start", "--classification", "SMALL", "--pr-bound");
   run(process.execPath, ".agent-core/rules/scope-guard.mjs", "start", "--task-id", "FIX", "--base", "main",
-    "--intent", "Update the profile", ...files.flatMap(file => ["--allow", file]));
+    "--intent", "Update the profile", ...[...files, "added.js"].flatMap(file => ["--allow", file]));
   work("update", "--status", "IMPLEMENTING", "--agent", "worker");
   for (const file of files) put(file, "export const value = 1;\n");
   put("dashboard.js", 'export {value} from "./inbox.js";\n');
@@ -103,6 +104,43 @@ try {
   assert.match(patch, /-export const value = 0;/);
   assert.equal((await check("email")).verdict, "FEATURES REVIEWED");
   assert.match(patch, /-export const value = 0;/);
+
+  // A file added and then removed on this branch is absent at the merge
+  // base. Unrelated local work must not discard its last covered revision.
+  for (const dirty of [true, false]) {
+    work("start", "--force", "--classification", "SMALL", "--pr-bound");
+    work("update", "--status", "IMPLEMENTING", "--agent", "worker");
+    put("added.js", "export const added = 42;\n");
+    git("add", "added.js");
+    git("commit", "-qm", "add a new export");
+    put("photo.js", "export const value = 7;\n");
+    if (!dirty) git("commit", "-qam", "commit the unrelated edit");
+    assert.deepEqual((await check("added.js")).files, ["added.js"]);
+    git("rm", "-q", "added.js");
+    git("commit", "-qm", "remove the new export");
+    if (dirty) {
+      assert.equal((await check(["added.js", "photo.js"], null, [], ["Partial."])).verdict, "VERIFICATION BLOCKED");
+      assert.match(patch, /-export const added = 42;/);
+      assert.match(patch, /\+export const value = 7;/);
+    }
+    assert.equal((await check("added.js", null, [], ["Incomplete inspection."])).verdict, "VERIFICATION BLOCKED");
+    assert.deepEqual(deleted, ["added.js"]);
+    assert.match(patch, /-export const added = 42;/);
+    assert(!patch.includes("photo.js"));
+    assert.equal((await check("added.js")).verdict, "FEATURES REVIEWED");
+    assert.deepEqual(deleted, ["added.js"]);
+    assert.match(patch, /-export const added = 42;/);
+  }
+  // A never-committed export cannot be recovered once removed. Do not
+  // dispatch a review with an empty patch or advance the existing receipt.
+  put("added.js", "export const localOnly = true;\n");
+  assert.equal((await check("added.js")).verdict, "FEATURES REVIEWED");
+  fs.unlinkSync(path.join(project, "added.js"));
+  const beforeGap = calls;
+  const gap = await check("added.js");
+  assert.equal(gap.verdict, "VERIFICATION BLOCKED");
+  assert.match(gap.reasons[0], /previous version.*added\.js/);
+  assert.equal(calls, beforeGap);
   console.log("Feature review integration: PASS (nested and mixed dependencies, version reuse, stale evidence and scope)");
 } finally {
   fs.rmSync(project, { recursive: true, force: true });
