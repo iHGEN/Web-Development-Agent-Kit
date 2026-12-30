@@ -5,11 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { readChangeSet, runAutoFix } from "./changes-autofix.mjs";
+import { readChangeSet, runAutoFix, verificationOutputDigest } from "./changes-autofix.mjs";
 import { resolveChangesReviewIntent } from "./changes-review-intent.mjs";
 
 const DEFAULT_SELECTION = "Current staged, unstaged and relevant untracked changes; exclude committed changes.";
 const DEFAULT_TIMEOUT_SECONDS = 600;
+const COMMAND_OUTPUT_LIMIT = 256 * 1024;
 
 function options(argv) {
   const values = {};
@@ -204,8 +205,12 @@ async function codexSession(executable, project, prompt, sandbox, phase, timeout
     if (event.type === "thread.started") started = Boolean(event.thread_id);
     if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") lastMessage = event.item.text;
     if (event.type === "item.completed" && event.item?.type === "command_execution") {
+      // Preserve failure identity before retaining just the bounded output tail.
+      const output = String(event.item.aggregated_output || event.item.output || "");
+      const outputDigest = phase === "verify" && output.length > COMMAND_OUTPUT_LIMIT
+        ? verificationOutputDigest(output, project) : undefined;
       commands.push({ command: event.item.command || "", exitCode: event.item.exit_code,
-        output: String(event.item.aggregated_output || event.item.output || "").slice(-256 * 1024) });
+        output: output.slice(-COMMAND_OUTPUT_LIMIT), outputDigest });
     }
     if (event.type === "turn.completed") {
       // Codex counts cached input inside input_tokens. Track it separately,

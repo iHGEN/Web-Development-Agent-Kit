@@ -72,7 +72,7 @@ export function featureState(job, snapshot, roots = [], callers = [], repairLink
   }
   // Combine discovered and declared edges before traversing. This also covers
   // chains that alternate between a JS import and an application-level rule.
-  for (const { provider, consumer } of localConsumers(snapshot.repository_root, [...owners.keys()])) {
+  for (const { provider, consumer } of localConsumers(snapshot.repository_root, [...owners.keys()], snapshot.publication_state)) {
     register(consumer);
     for (const id of owners.get(consumer)) for (const dependency of owners.get(provider)) {
       const target = byId.get(id);
@@ -139,9 +139,19 @@ export function featureState(job, snapshot, roots = [], callers = [], repairLink
   return { ...impact, selected, features, digest, status, progress, version, links: [...links.values()] };
 }
 
+// Older records stored the attempted HEAD even when coverage was incomplete.
+export function coveredHead(record) {
+  return record?.covered_head ?? (record?.status === "REVIEWED" ? record.head ?? null : null);
+}
+
 export function markFeatures(job, state, ids, status, runId, head) {
   const records = new Map((job.quality.feature_reviews || []).map(r => [r.id, r]));
-  for (const id of ids) records.set(id, { id, digest: state.digest(id), status, run_id: runId, head });
+  for (const id of ids) {
+    // Undefined means incomplete coverage. Null means the covered input
+    // had uncommitted changes and needs a diff from the merge base.
+    const covered_head = head === undefined ? coveredHead(records.get(id)) : head;
+    records.set(id, { id, digest: state.digest(id), status, run_id: runId, covered_head });
+  }
   job.quality.feature_reviews = [...records.values()];
   job.quality.feature_links = state.links;
 }

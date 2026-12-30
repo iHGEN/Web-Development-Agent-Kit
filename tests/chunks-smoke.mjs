@@ -86,6 +86,22 @@ try {
     fail(new RegExp(status), "check-run", "--script", "test");
   }
   work("update", "--status", "IMPLEMENTING");
+  const resumed = work("chunk-next");
+  assert.equal(resumed.action, "WORK");
+  assert.equal(work("show").job.next_action, `${resumed.action} ${resumed.id} ${resumed.goal}`);
+  work("update", "--status", "WAITING_EXTERNAL");
+  assert.equal(work("chunk-next").reason, "WAITING_EXTERNAL");
+  work("update", "--status", "IMPLEMENTING", "--next", "Inspect the response first");
+  assert.equal(work("show").job.next_action, "Inspect the response first");
+  assert.equal(verify("a").next.action, "INTEGRATE");
+  work("update", "--status", "BLOCKED");
+  work("update", "--status", "TESTING");
+  assert.equal(work("chunk-next").action, "INTEGRATE");
+  assert.match(work("show").job.next_action, /Run final integration check test/);
+  work("update", "--status", "WAITING_EXTERNAL");
+  write("a.cjs", "process.exit(0); // changed while paused\n");
+  assert.equal(work("update", "--status", "IMPLEMENTING").next_chunk.action, "WORK");
+  assert.equal(work("show").job.next_action, "WORK a Test a");
   assert.equal(verify("a").next.action, "INTEGRATE");
   write("integration.cjs", `require("node:fs").writeFileSync("ran", "yes");
     require("node:child_process").execFileSync(process.execPath, [
@@ -106,7 +122,21 @@ try {
   work("update", "--status", "TESTING");
   assert.equal(work("chunk-next").action, "INTEGRATE");
   assert.equal(work("check-run", "--script", "test").status, "PASS");
+  work("update", "--status", "WAITING_USER");
+  work("update", "--status", "VALIDATING");
+  assert.equal(work("chunk-next").action, "VALIDATE");
+  assert.match(work("show").job.next_action, /Validate acceptance/);
   assert.equal(work(...done).status, "DONE");
+
+  // Returning to planning must remain possible when the old inputs cannot
+  // be inspected until the plan is replaced.
+  task = "REPLAN";
+  work("start", "--classification", "SMALL", "--local-only");
+  plan([{ ...chunks[0], files: ["old-path"] }]);
+  work("update", "--status", "BLOCKED");
+  fs.mkdirSync(path.join(project, "old-path"));
+  assert.equal(work("update", "--status", "QUEUED").status, "QUEUED");
+  assert.equal(plan([chunks[0]]).action, "WORK");
 
   task = "TYPESCRIPT";
   const pkg = fs.readFileSync(path.join(project, "package.json"), "utf8");

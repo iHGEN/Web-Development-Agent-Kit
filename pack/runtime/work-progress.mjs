@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { createQuality, ensureQuality, assertSpecificationReady, evaluateQuality, invalidateReview, QUALITY_COMMANDS, runQualityCommand } from "./quality-pipeline.mjs";
 import { runSpecKitImport, assertSpecKitArtifactsCurrent } from "./speckit-handoff.mjs";
 
-import { runChunks, budgetStop } from "./chunk-flow.mjs";
+import { runChunks, budgetStop, refreshChunkProgress } from "./chunk-flow.mjs";
 import { chunkGuidance } from "./chunk-guidance.mjs";
 import { assertCoverage, isStopped } from "./chunk-state.mjs";
 
@@ -443,6 +443,7 @@ function start(project, args) {
     schema_version: 3,
     incremental: true,
     task_id: taskId,
+    instance_id: randomUUID(),
     title: getArg(args, "--title") || taskId,
     classification,
     high_risk: highRisk,
@@ -497,6 +498,7 @@ function update(project, args) {
 
   setBudget(job, args);
   const requestedStatus = getArg(args, "--status");
+  const wasStopped = isStopped(job.status);
   // A local task can become PR-bound later, but cannot downgrade a PR-bound
   // task to bypass its scope/review completion gate.
   if (hasArg(args, "--pr-bound")) job.pr_bound = true;
@@ -565,6 +567,12 @@ function update(project, args) {
     }
   }
   const next = getArg(args, "--next");
+  let resumedChunk;
+  if (wasStopped && !isStopped(job.status)) {
+    // Replanning must remain possible even if the old inputs are unusable.
+    if (job.chunks && IMPLEMENTATION_OR_LATER.has(job.status)) resumedChunk = refreshChunkProgress(project, job);
+    else job.next_action = job.status;
+  }
   if (next) job.next_action = next;
 
   const implTotal = numberArg(args, "--implementation-total");
@@ -591,7 +599,7 @@ function update(project, args) {
   if (hasArg(args, "--replan")) job.metrics.replans += 1;
   if (hasArg(args, "--handoff")) job.metrics.handoffs += 1;
   writeJob(project, job);
-  return job;
+  return resumedChunk ? { ...job, next_chunk: resumedChunk } : job;
 }
 function planValidate(project, args) {
   const taskId = safeTaskId(getArg(args, "--task-id"));
@@ -639,6 +647,10 @@ function cycle(project, args) {
   const usageOnly = hasArg(args, "--usage-only");
   if (usageOnly ? kind : !CYCLE_KINDS.has(kind)) throw new Error(`Choose --usage-only or --kind one of: ${[...CYCLE_KINDS].join(", ")}`);
   const { job } = loadJob(project, taskId);
+  const expectedInstance = getArg(args, "--expected-instance");
+  if (expectedInstance !== null && expectedInstance !== (job.instance_id ?? "legacy")) {
+    throw new Error("Task was replaced before its provider cycle could be recorded.");
+  }
   if (job.status === "DONE") throw new Error("DONE jobs are immutable. Reopen the job before recording more cycles.");
   if (kind === "implementation" && job.governance.plan_required) assertPlanReady(job);
 
@@ -853,8 +865,8 @@ function main() {
         }
         const stop = budgetStop(job);
         if (stop && job.status !== "DONE") result.stop = stop;
-        if (job.chunks && ["IMPLEMENTING", "FIXING"].includes(job.status) && command === "update") {
-          result.next_chunk = runChunks(project, "chunk-next", job, () => null, writeJob);
+        if (command === "update" && job.chunks && (job.next_chunk || ["IMPLEMENTING", "FIXING"].includes(job.status))) {
+          result.next_chunk = job.next_chunk || runChunks(project, "chunk-next", job, () => null, writeJob);
         } else if (command === "start" || command === "prepare-small") {
           const files = job.target_files || getAllArgs(args, "--file");
           result.guidance = chunkGuidance(project, { title: job.title, files, taskId: job.task_id });

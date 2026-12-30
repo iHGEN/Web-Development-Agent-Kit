@@ -810,27 +810,33 @@ async function main(argv) {
         return 4;
       }
     }
-    assertChunksComplete(project, job, job.chunks ? sourceDigest(project) : null);
+    const revalidate = options.reuseCurrent && ["auto", "codex"].includes(options.provider);
+    // Full revalidation gets chunk and integration failures in before_review.
+    // Other routes must still check them before selecting a review scope.
+    if (!revalidate || options.incremental) assertChunksComplete(project, job, job.chunks ? sourceDigest(project) : null);
     // Reuse is explicit. A prior PASS alone is insufficient, and an ordinary
     // review still starts a fresh independent provider. A changed job during
     // validation must not supersede its newer review attempt.
     const prior = job.quality?.code_review;
     const attempt = job.quality?.review_attempt;
-    if (options.reuseCurrent && ["auto", "codex"].includes(options.provider)
-      && prior?.status === "PASS" && prior.provenance?.provider === "codex"
+    const candidate = prior?.status === "PASS" && prior.provenance?.provider === "codex"
       && attempt?.status === "COMPLETE" && prior.source === "codex-" + attempt.run_id
-      && !job.quality.known_findings?.some(finding => finding.severity !== "P3")) {
+      && !job.quality.known_findings?.some(finding => finding.severity !== "P3");
+    // Stack recovery requests --reuse-current even for damaged or blocked
+    // reports. Check local evidence before spending another full review.
+    // Initial incremental reviews still need to discover the first findings.
+    if (revalidate && (!options.incremental || candidate)) {
       const gate = evaluateQuality(job, project);
       const current = readState(project, `.agent-core/state/jobs/${options.taskId}.json`);
       if (JSON.stringify(current) !== JSON.stringify(job)) throw new Error("Task changed while revalidating the prior review.");
       if (options.incremental && job.quality.feature_baseline && prior.change_digest !== gate.change_digest) {
         return await scoped([]);
       }
-      if (options.incremental && gate.before_review?.length) {
+      if (gate.before_review?.length) {
         printResult(options, { task_id: job.task_id, verdict: "NOT READY", action: "REFRESH_CHECKS", reasons: gate.before_review });
         return 4;
       }
-      if (gate.ok && gate.review_artifact_current) {
+      if (candidate && gate.ok && gate.review_artifact_current) {
         printResult(options, { task_id: options.taskId, run_id: attempt.run_id, provider: prior.provenance.provider,
           verdict: "READY TO OPEN PR", review_verdict: "READY TO OPEN PR", reasons: [], report_path: prior.report_path, reused: true });
         return 0;

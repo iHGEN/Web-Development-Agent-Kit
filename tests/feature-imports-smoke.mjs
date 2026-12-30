@@ -69,6 +69,12 @@ try {
   assert.throws(() => edges("../outside/consumer.ts"), /invalid repository-relative/);
   write("huge.ts", "x".repeat(1024 * 1024 + 1));
   assert.throws(() => edges("src/room.ts"), { code: "FEATURE_IMPORTS_INCOMPLETE" });
+  const large = git("hash-object", "-w", "huge.ts").toString().trim();
+  fs.unlinkSync(path.join(root, "huge.ts"));
+  for (const id of [large, "0".repeat(large.length)]) {
+    const publication = [{ file: "src/demo.ts", variants: { index: `100644 ${id} 0` } }];
+    assert.throws(() => localConsumers(root, ["src/room.ts"], publication), { code: "FEATURE_IMPORTS_INCOMPLETE" });
+  }
   console.log("Feature imports: PASS (static JS/TS, transitive callers, tests, cycles, ignored files and limits)");
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });

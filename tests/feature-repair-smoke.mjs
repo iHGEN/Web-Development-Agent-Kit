@@ -64,7 +64,7 @@ try {
   git("switch", "-qc", "topic");
   work("start", "--classification", "SMALL", "--pr-bound");
   run(process.execPath, [".agent-core/rules/scope-guard.mjs", "start", "--task-id", "FIX", "--base", "main",
-    "--intent", "Update the selected values", ...paths.flatMap(file => ["--allow", file])]);
+    "--intent", "Update the selected values", ...[...paths, "dashboard.js"].flatMap(file => ["--allow", file])]);
   work("update", "--status", "IMPLEMENTING", "--agent", "worker");
 
   // The finding lives in an unchanged caller. Only its provider is edited.
@@ -138,6 +138,55 @@ try {
   const reopened = quality().finding_ledger.entries.find(e => e.id === "BUG-001");
   assert.equal(reopened.status, "OPEN");
   assert.equal(reopened.first_review, resolved.first_review);
+
+  // Use a fresh ledger so the earlier explicit link cannot hide a missed import.
+  work("start", "--force", "--classification", "SMALL", "--pr-bound");
+  work("update", "--status", "IMPLEMENTING", "--agent", "worker");
+  value("email.js", 2);
+  put("inbox.js", "export const newValue = 2;\n");
+  git("add", "inbox.js");
+  put("dashboard.js", 'export {value} from "./email.js";\n');
+  run(process.execPath, ["check.mjs"]);
+  const callers = ["check.mjs", "dashboard.js", "inbox.js"];
+  assert.deepEqual((await check(["inbox.js"])).files, callers, "An unstaged redirect hid the index caller.");
+  assert.match(patch, /-export \{value\} from "\.\/inbox\.js";/);
+  // The reverse split matters too. The committed provider changed, while
+  // the committed caller still has its original merge-base contents.
+  put("inbox.js", "export const newValue = 3;\n");
+  git("commit", "-qm", "rename the provider export", "--", "inbox.js");
+  git("add", "dashboard.js");
+  assert.deepEqual((await check(["inbox.js"])).files, callers, "A staged redirect hid the committed caller.");
+  assert.match(patch, /Staged changes[\s\S]*-export \{value\} from "\.\/inbox\.js";/);
+  // Now only a distinct staged blob links to the provider.
+  git("commit", "-qam", "redirect the working caller");
+  put("dashboard.js", 'export {value as value} from "./inbox.js";\n');
+  git("add", "dashboard.js");
+  put("dashboard.js", 'export {value} from "./email.js";\n');
+  assert.deepEqual((await check(["inbox.js"])).files, callers);
+  assert.match(patch, /Staged changes[\s\S]*\+export \{value as value\} from "\.\/inbox\.js";/);
+  // Commit that caller and stage the redirect. Only HEAD still imports inbox.
+  git("commit", "-qm", "commit the alternate caller");
+  git("add", "dashboard.js");
+  assert.deepEqual((await check(["inbox.js"])).files, callers);
+  assert.match(patch, /Committed changes[\s\S]*\+export \{value as value\} from "\.\/inbox\.js";/);
+
+  // Both the provider and its dynamically loaded consumer are edited. The
+  // declared edge must survive the repair without creating a reverse edge.
+  const dynamic = 'const name = "inbox"; export const { value } = await import("./" + name + ".js");\n';
+  put("dashboard.js", dynamic);
+  value("inbox.js", 1);
+  git("commit", "-qam", "load the inbox dynamically");
+  await check(["inbox.js"], [finding("DYNAMIC", "inbox.js")]);
+  value("inbox.js", 2);
+  put("dashboard.js", dynamic + "// Updated caller\n");
+  assert.equal(record("DYNAMIC", "dashboard.js").action, "REVIEW_FIXES");
+  assert.deepEqual(review(0, "--incremental").files, callers);
+  assert.deepEqual(quality().feature_links, [["inbox.js", "dashboard.js"]]);
+  value("inbox.js", 3);
+  run(process.execPath, ["check.mjs"], 1);
+  const features = review(0, "--feature-status").features;
+  for (const file of callers) assert.equal(features.find(f => f.files.includes(file)).status, "STALE");
+  assert.deepEqual((await check(["inbox.js"])).files, callers);
   console.log("Scoped repairs passed (unchanged callers, separate links, Git versions, resume, ID ownership).");
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

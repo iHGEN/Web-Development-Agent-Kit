@@ -207,8 +207,9 @@ function trustedTestInvocation(command) {
   return nodeTestReporter(command) === "tap";
 }
 
-// Recognize the built-in spec reporter for an evidence-only retry. Its
-// output must never be trusted, even if a test prints a TAP-like summary.
+// Other built-ins merit an evidence-only retry. Their output must never
+// authorize completion, even if a test prints a TAP-like summary.
+const retryableNodeReporters = new Set(["spec", "dot", "junit", "lcov"]);
 function nodeTestReporter(command) {
   const args = command.trim().split(/\s+/).slice(2);
   let reporter;
@@ -223,7 +224,7 @@ function nodeTestReporter(command) {
     const value = inlineValue ?? args[++index];
     if (!value || value.startsWith("-")) return null;
     if (option === "--test-reporter") {
-      if (reporter || !["tap", "spec"].includes(value)) return null;
+      if (reporter || (value !== "tap" && !retryableNodeReporters.has(value))) return null;
       reporter = value;
     } else if (!/^\d+$/.test(value) || Number(value) < 1 || !Number.isSafeInteger(Number(value))) return null;
   }
@@ -441,7 +442,7 @@ function packageTestStatus(project, command) {
         // forged TAP) can NEVER substitute for a recognized test runner.
         if (testCheck(simple)) sawDirectTestRunner = true;
         else if (/^node\s+--test\s/i.test(simple) && safeCommand(simple) && testPattern.test(simple)
-          && nodeTestReporter(simple) === "spec") {
+          && retryableNodeReporters.has(nodeTestReporter(simple))) {
           sawDirectTestRunner = true;
           unsupportedReporter = true;
           return false; // Still inspect every other command and lifecycle hook.
@@ -700,6 +701,16 @@ function redactedVerificationText(value) {
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[REDACTED]@");
 }
 
+// Ignore TAP timing noise and the temporary checkout path on each attempt.
+function normalizeVerificationText(value, candidate) {
+  return redactedVerificationText(value).replaceAll(candidate, "<candidate>")
+    .replaceAll(candidate.replaceAll("\\", "/"), "<candidate>").replace(/^\s*#?\s*duration_ms:? .+$/gm, "");
+}
+
+export function verificationOutputDigest(output, candidate) {
+  return crypto.createHash("sha256").update(normalizeVerificationText(output, candidate)).digest("hex");
+}
+
 function boundedVerificationText(value, limit) {
   const text = redactedVerificationText(value);
   if (text.length <= limit) return text;
@@ -930,12 +941,9 @@ async function verifyCandidate({ gitBin, worktree, temporary, candidateTree, pas
       retryFeedback = feedback;
       continue;
     }
-    // Hash the complete redacted capture, independently of the excerpt
-    // budget above. Ignore TAP timing noise and temporary checkout paths.
-    const normalize = text => redactedVerificationText(text).replaceAll(candidate, "<candidate>")
-      .replaceAll(candidate.replaceAll("\\", "/"), "<candidate>").replace(/^\s*#?\s*duration_ms:? .+$/gm, "");
     const failed = [...failedExecutions, ...failedTestOutputs, ...maskedScripts].map(item =>
-      JSON.stringify([normalize(item.command), item.exitCode, normalize(item.output)])).sort();
+      JSON.stringify([normalizeVerificationText(item.command, candidate), item.exitCode,
+        item.outputDigest ?? verificationOutputDigest(item.output, candidate)])).sort();
     return { feedback, blocker: crypto.createHash("sha256").update(JSON.stringify(failed)).digest("hex") };
   }
 }

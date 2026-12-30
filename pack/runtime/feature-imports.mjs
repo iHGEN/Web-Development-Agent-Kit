@@ -67,7 +67,42 @@ function* specifiers(code) {
   }
 }
 
-export function localConsumers(root, seeds) {
+// Read the additional Git versions in one bounded process. Only regular blobs
+// from the snapshot are eligible. Never check out files or apply filters.
+function* gitVersions(root, publication) {
+  const requests = [];
+  for (const { file, head_entry, working_entry, variants } of publication) {
+    if (!source.test(file) || !usable(file)) continue;
+    // An unchanged index points to HEAD. Even a caller unchanged from the
+    // merge base can break when only its provider changes in that revision.
+    for (const entry of new Set([head_entry, variants?.index])) {
+      if (!entry || entry === working_entry || /^(120000|160000) /.test(entry)) continue;
+      const match = /^100(?:644|755) ([a-f0-9]{40}|[a-f0-9]{64}) 0$/.exec(entry);
+      if (!match) incomplete("invalid Git source entry");
+      requests.push([file, match[1]]);
+    }
+  }
+  if (!requests.length) return;
+  const batch = spawnSync("git", ["cat-file", "--batch"], {
+    cwd: root, input: requests.map(([, id]) => id + "\n").join(""), timeout: 10000,
+    maxBuffer: 65 * 1024 * 1024, windowsHide: true,
+  });
+  if (batch.error || batch.status !== 0) incomplete("Git source versions unavailable or too large");
+  const data = batch.stdout;
+  let offset = 0;
+  for (const [file, id] of requests) {
+    const end = data.indexOf(10, offset);
+    const header = data.toString("ascii", offset, end).split(" ");
+    const size = Number(header[2]);
+    offset = end + 1;
+    if (end < 0 || header[0] !== id || header[1] !== "blob" || !Number.isSafeInteger(size)
+      || size < 0 || data[offset + size] !== 10) incomplete("invalid Git source blob");
+    yield [file, data.subarray(offset, offset + size)];
+    offset += size + 1;
+  }
+}
+
+export function localConsumers(root, seeds, publication = []) {
   if (!Array.isArray(seeds) || !seeds.every(valid)) incomplete("invalid repository-relative seed path");
   const queue = new Set(seeds.filter(usable).sort());
   if (!queue.size) return [];
@@ -77,7 +112,22 @@ export function localConsumers(root, seeds) {
   if (inventory.error || inventory.status !== 0) incomplete("Git inventory unavailable or exceeds 8 MiB");
   const paths = new Set(inventory.stdout.split("\0").filter(usable));
   const reverse = new Map();
-  let count = 0, bytes = 0, edges = 0;
+  const scanned = new Set();
+  let bytes = 0, edges = 0;
+  function account(file, size) {
+    scanned.add(file);
+    if (scanned.size > 5000 || size > 1024 * 1024 || (bytes += size) > 64 * 1024 * 1024) {
+      incomplete("limit of 5000 files, 1 MiB per file or 64 MiB total exceeded");
+    }
+  }
+  function scan(file, code) {
+    for (const request of specifiers(code)) {
+      if (++edges > 100000) incomplete("more than 100000 static imports");
+      const key = path.posix.join(path.posix.dirname(file), request).replace(/\/$/, "");
+      if (!reverse.has(key)) reverse.set(key, new Set());
+      reverse.get(key).add(file);
+    }
+  }
   try {
     for (const file of new Set([...queue, ...paths])) {
       if (!source.test(file) && !queue.has(file)) continue;
@@ -87,16 +137,12 @@ export function localConsumers(root, seeds) {
         continue;
       }
       if (!stat || !source.test(file)) continue;
-      if (++count > 5000 || stat.size > 1024 * 1024 || (bytes += stat.size) > 64 * 1024 * 1024) {
-        incomplete("limit of 5000 files, 1 MiB per file or 64 MiB total exceeded");
-      }
-      const code = fs.readFileSync(path.join(root, file), "utf8");
-      for (const request of specifiers(code)) {
-        if (++edges > 100000) incomplete("more than 100000 static imports");
-        const key = path.posix.join(path.posix.dirname(file), request).replace(/\/$/, "");
-        if (!reverse.has(key)) reverse.set(key, new Set());
-        reverse.get(key).add(file);
-      }
+      account(file, stat.size);
+      scan(file, fs.readFileSync(path.join(root, file), "utf8"));
+    }
+    for (const [file, data] of gitVersions(root, publication)) {
+      account(file, data.length);
+      scan(file, data.toString("utf8"));
     }
   } catch (error) {
     if (error.code === "FEATURE_IMPORTS_INCOMPLETE") throw error;

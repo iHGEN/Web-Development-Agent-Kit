@@ -4,7 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { planImpact } from "./feature-impact.mjs";
-import { featureState, markFeatures, committedHead, workingVersions, advanceBaseline } from "./feature-state.mjs";
+import { featureState, markFeatures, committedHead, coveredHead, workingVersions, advanceBaseline } from "./feature-state.mjs";
 import { validateFeatureReport } from "./feature-review.mjs";
 import { loadJob, writeJob } from "./work-progress.mjs";
 import { sourceDigest, invalidateReview } from "./quality-pipeline.mjs";
@@ -14,13 +14,13 @@ import { updateLedger } from "./finding-ledger.mjs";
 function writePatch(snapshot, state, job, directory) {
   const old = (job.quality.feature_reviews || []).filter(r => state.affected.includes(r.id));
   const opts = { cwd: snapshot.repository_root, timeout: 10000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
-  const previous = old[0]?.head;
+  const previous = coveredHead(old[0]);
   const baseline = old.length === state.affected.length && /^[a-f0-9]{40,64}$/.test(previous)
-    && old.every(r => r.head === previous) && spawnSync("git", ["merge-base", "--is-ancestor", previous, "HEAD"], opts).status === 0
+    && old.every(r => coveredHead(r) === previous) && spawnSync("git", ["merge-base", "--is-ancestor", previous, "HEAD"], opts).status === 0
     ? previous : snapshot.merge_base;
   const changed = new Set([...snapshot.files, ...state.selected]);
   const paths = state.files.filter(file => changed.has(file));
-  const divergent = snapshot.publication_state.some(p => p.variants && paths.includes(p.file));
+  const divergent = snapshot.publication_state.some(p => (p.variants || p.head_entry !== p.working_entry) && paths.includes(p.file));
   // A single diff to the working tree can hide staged or committed versions.
   const comparisons = divergent ? [
     ["Committed", baseline, "HEAD"],
@@ -72,8 +72,11 @@ export async function runFeatureReview(project, options, invoke) {
       if (!roots.length) return { ...base, verdict: "NOT READY", action: "SELECT_FIX",
         reasons: ["Select a changed input for " + repair.id + " with --fix."] };
       fixes.push(...roots);
-      for (const root of roots) for (const caller of repair.files) {
-        if (!roots.includes(caller)) repairLinks.push([root, caller]);
+      // When the reported file itself changed, --depends-on names its
+      // callers, even if they are also selected for their own edits.
+      const providers = roots.includes(repair.file) ? [repair.file] : roots;
+      for (const provider of providers) for (const caller of repair.files) {
+        if (!providers.includes(caller)) repairLinks.push([provider, caller]);
       }
     }
   } else if (!fixes.length && !options.featureStatus) {
@@ -142,11 +145,12 @@ export async function runFeatureReview(project, options, invoke) {
     };
     // A downstream defect must not reopen a provider that passed inspection.
     // Incomplete coverage cannot certify even the seemingly clean subset.
-    markFeatures(job, state, affected, complete ? "REVIEWED" : "BLOCKED", runId, committedHead(snapshot));
+    const head = complete ? committedHead(snapshot) : undefined;
+    markFeatures(job, state, affected, complete ? "REVIEWED" : "BLOCKED", runId, head);
     if (verdict === "FAIL") {
       const broken = report.findings.filter(f => f.severity !== "P3").map(f => f.file);
       const failed = planImpact(state.features, broken).affected.filter(id => selected.has(id));
-      markFeatures(job, state, failed, "FAIL", runId, committedHead(snapshot));
+      markFeatures(job, state, failed, "FAIL", runId, head);
     }
     // A partial report must never be imported as a full PR approval.
     if (verdict !== "PASS") invalidateReview(job);

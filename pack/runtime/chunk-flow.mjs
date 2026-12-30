@@ -30,15 +30,30 @@ function next(project, job, state) {
   };
 }
 
-function checkpoint(project, job, writeJob) {
+function nextAction(packet) {
+  switch (packet.action) {
+    case "STOP": return packet.reason;
+    case "PLAN": return "Obtain the required plan approval before implementing chunks.";
+    case "INTEGRATE": return "Run final integration check " + packet.check + " and validate the whole task.";
+    case "VALIDATE": return "Validate acceptance and complete required reviews.";
+    case "DONE": return "DONE";
+    default: return packet.action + " " + packet.id + " " + packet.goal;
+  }
+}
+
+// A resume and a verification must save the same advice for the same inputs.
+export function refreshChunkProgress(project, job) {
   const state = chunkState(project, job);
   const packet = next(project, job, state);
   job.implementation.total = state.total;
   job.implementation.completed = state.verified;
   job.implementation.active = state.active?.item.id || null;
-  job.next_action = packet.action === "PLAN" ? "Obtain the required plan approval before implementing chunks."
-    : packet.reason || (packet.id ? packet.action + " " + packet.id + " " + packet.goal
-    : "Run final integration check " + packet.check + " and validate the whole task.");
+  job.next_action = nextAction(packet);
+  return packet;
+}
+
+function checkpoint(project, job, writeJob) {
+  const packet = refreshChunkProgress(project, job);
   writeJob(project, job);
   return packet;
 }

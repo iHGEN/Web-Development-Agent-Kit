@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import * as reporters from "node:test/reporters";
 import { readChangeSet, runAutoFix } from "../pack/runtime/changes-autofix.mjs";
 
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "web-kit-feedback-test-")));
@@ -45,7 +46,7 @@ function assertRedacted(prompt) {
 }
 
 async function scenario(name, {
-  persistent = false, unsupportedReporter = false, verboseFailure = null, largeDiagnostics = false,
+  persistent = false, unsupportedReporter = null, viaNpm = false, verboseFailure = null, largeDiagnostics = false,
   missingEvidence = null, repeatedReview = false, exhaust = false,
 } = {}) {
   const project = path.join(root, name);
@@ -78,9 +79,9 @@ async function scenario(name, {
     fs.writeFileSync(sourceFile, "export const value = 1;\n");
     fs.writeFileSync(path.join(project, "tests/feature.test.mjs"),
       `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { value } from "../src/feature.mjs";\ntest(process.env.WEB_KIT_FEEDBACK_CASE || "feature behavior", () => assert.equal(value, 1, "${assertionMarker}"));\n`);
-    if (unsupportedReporter === "npm") {
+    if (viaNpm) {
       fs.writeFileSync(path.join(project, "package.json"), JSON.stringify({
-        private: true, scripts: { test: "node --test --test-reporter=spec tests/feature.test.mjs" },
+        private: true, scripts: { test: `node --test --test-reporter=${unsupportedReporter} tests/feature.test.mjs` },
       }));
     }
     git(["add", "."]);
@@ -104,7 +105,7 @@ async function scenario(name, {
         codexSession: async (_codex, cwd, prompt, _sandbox, phase) => {
           prompts.push({ phase, prompt });
           // The initial review producing initialReport already used one session.
-          if (unsupportedReporter === "npm") assert(prompts.length + 1 <= 5, "Five-session budget exceeded.");
+          if (unsupportedReporter) assert(prompts.length + 1 <= 5, "Five-session budget exceeded.");
           if (phase === "fix") {
             attempt++;
             if (unsupportedReporter) assert.equal(attempt, 1, "A reporter mismatch must not trigger a second fixer.");
@@ -143,8 +144,8 @@ async function scenario(name, {
               }
             }
             if (checks === 1) firstCandidate = cwd;
-            const reporter = unsupportedReporter && (checks === 1 || exhaust) ? "spec" : "tap";
-            const useNpm = unsupportedReporter === "npm" && reporter === "spec";
+            const reporter = unsupportedReporter && (checks === 1 || exhaust) ? unsupportedReporter : "tap";
+            const useNpm = viaNpm && reporter !== "tap";
             const args = ["--test", `--test-reporter=${reporter}`, "tests/feature.test.mjs"];
             const testCase = verboseFailure === "different" && checks === 2 ? "service-availability" : "rate-limit";
             const result = spawnSync(useNpm ? "npm" : process.execPath, useNpm ? ["test"] : args, {
@@ -246,9 +247,14 @@ try {
     return true;
   };
   const repaired = await scenario("repaired-from-feedback");
-  const formatRecovered = await scenario("supported-reporter-recovery", { unsupportedReporter: true });
-  assert.deepEqual(await scenario("npm-reporter-recovery", { unsupportedReporter: "npm" }), { attempts: 1, checks: 2, prompts: 4 });
-  await scenario("npm-reporter-still-unsupported", { unsupportedReporter: "npm", exhaust: true });
+  for (const unsupportedReporter of ["spec", "junit", "dot", "lcov"]) {
+    if (unsupportedReporter === "lcov" && !reporters.lcov) continue; // Older Node releases lack LCOV.
+    for (const viaNpm of [false, true]) {
+      const name = `${viaNpm ? "npm" : "direct"}-${unsupportedReporter}-recovery`;
+      assert.deepEqual(await scenario(name, { unsupportedReporter, viaNpm }), { attempts: 1, checks: 2, prompts: 4 });
+    }
+  }
+  await scenario("npm-reporter-still-unsupported", { unsupportedReporter: "spec", viaNpm: true, exhaust: true });
   await scenario("different-verbose-failures", { verboseFailure: "different" });
   await scenario("repeated-verbose-failure", { verboseFailure: "repeat", persistent: true });
   await scenario("missing-command-events", { missingEvidence: "events" });
@@ -257,7 +263,7 @@ try {
   await scenario("persistent-review", { repeatedReview: true });
   const blocked = await scenario("persistent-failure", { persistent: true, largeDiagnostics: true });
   process.stdout.write = write;
-  console.log(`Auto-fix verification feedback: PASS (real TAP failure repaired in ${repaired.attempts} passes; direct and npm-wrapped spec corrected in ${formatRecovered.checks} verifications, ${formatRecovered.attempts} fixer; distinct verbose failures reached pass 3; missing-event/check diagnostics recovered; persistent failure blocked after ${blocked.attempts}; bounded and redacted diagnostic handoff).`);
+  console.log(`Auto-fix verification feedback: PASS (real TAP failure repaired in ${repaired.attempts} passes; direct and npm-wrapped non-TAP reporters corrected in 2 verifications, 1 fixer; distinct verbose failures reached pass 3; missing-event/check diagnostics recovered; persistent failure blocked after ${blocked.attempts}; bounded and redacted diagnostic handoff).`);
 } finally {
   process.stdout.write = write;
   if (previousSecret === undefined) delete process.env.WEB_KIT_FEEDBACK_TEST_API_KEY;

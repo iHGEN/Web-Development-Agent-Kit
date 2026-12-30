@@ -429,6 +429,7 @@ function invokeWorkProgress(paths, job, kind, evidence, usage) {
     paths.workProgress,
     "cycle",
     "--task-id", String(job.task_id),
+    "--expected-instance", job.instance_id ?? "legacy",
     ...(kind ? ["--kind", kind] : ["--usage-only"]),
     "--project", paths.project,
     ...(evidence ? ["--evidence", evidence] : []),
@@ -459,22 +460,28 @@ function recordProviderTurn(provider, sessionId, turnKey, totals = null) {
   const job = active?.job || null;
   const jobId = job?.task_id || null;
   const currentCycles = Number(job?.metrics?.ai_cycles || 0);
-  const sameJob = Boolean(jobId && observation.task_id === jobId);
+  const sameTask = Boolean(jobId && observation.task_id === jobId);
+  const instance = job?.instance_id ?? null;
+  const sameJob = sameTask && (observation.job_instance_id ?? null) === instance;
   const providerAlreadyRecordedCycle = sameJob
     && Number.isFinite(Number(observation.job_ai_cycles))
     && currentCycles > Number(observation.job_ai_cycles);
-  const previous = sameJob && sameSession ? observation.token_baseline : null;
+  // Replacing a task resets its own counters, but the same provider session
+  // continues to report cumulative totals across that boundary.
+  const previous = sameTask && sameSession ? observation.token_baseline : null;
   // A gap or a delayed callback cannot lower the high water mark. Re-establish
   // a baseline on the next reliable sample rather than charging for the gap.
   const monotonic = totals && (!previous || (totals.input >= previous.input && totals.output >= previous.output));
   const baseline = monotonic ? totals : previous ? { ...previous, gap: true } : null;
   // A manual cycle can include either, both or neither token counter. Only
   // credit the part of this provider interval that has not yet been reported.
-  const prior = observation.job_tokens;
+  const prior = sameJob ? observation.job_tokens : { input: 0, output: 0 };
+  const manualInput = prior ? Math.max(0, (job?.metrics?.reported_input_tokens ?? 0) - prior.input) : 0;
+  const manualOutput = prior ? Math.max(0, (job?.metrics?.reported_output_tokens ?? 0) - prior.output) : 0;
   const usage = monotonic && previous && !previous.gap && (prior || !providerAlreadyRecordedCycle)
     ? tokenTotals(
-      Math.max(0, totals.input - previous.input - (prior ? job.metrics.reported_input_tokens - prior.input : 0)),
-      Math.max(0, totals.output - previous.output - (prior ? job.metrics.reported_output_tokens - prior.output : 0))
+      Math.max(0, totals.input - previous.input - manualInput),
+      Math.max(0, totals.output - previous.output - manualOutput)
     ) : null;
   const record = (kind, evidence = "") => invokeWorkProgress(paths, job, kind, evidence, usage);
   const repositoryChanged = Boolean(previousFingerprint && fingerprint && previousFingerprint !== fingerprint);
@@ -556,6 +563,9 @@ function recordProviderTurn(provider, sessionId, turnKey, totals = null) {
   // A successful cycle already stored its usage in the same job write.
   const accounted = recorded || !usage || !(usage.input || usage.output) || record(null);
   const refreshed = active?.file ? readJson(active.file, job) : job;
+  // A rejected write for a replaced task belongs to the old instance.
+  // Consume its session interval so the next callback cannot bill it again.
+  const replaced = (refreshed?.instance_id ?? null) !== instance;
   const shouldPreserveFingerprint = Boolean(repositoryChanged && attempted && !recorded);
   atomicWrite(paths.turnState, {
     schema_version: 3,
@@ -564,9 +574,10 @@ function recordProviderTurn(provider, sessionId, turnKey, totals = null) {
     session_id: sessionId || null,
     last_turn_key: turnKey,
     launch_id: launch,
-    token_baseline: accounted ? baseline : previous,
+    token_baseline: accounted || replaced ? baseline : previous,
     job_tokens: accounted ? tokenTotals(refreshed?.metrics?.reported_input_tokens, refreshed?.metrics?.reported_output_tokens) : prior,
     task_id: refreshed?.task_id || jobId,
+    job_instance_id: instance,
     job_ai_cycles: Number(refreshed?.metrics?.ai_cycles || currentCycles),
     repository_fingerprint: shouldPreserveFingerprint ? previousFingerprint : fingerprint,
     repository_path_fingerprints: shouldPreserveFingerprint ? previousPathFingerprints : currentPathFingerprints,

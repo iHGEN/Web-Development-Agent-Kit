@@ -21,14 +21,14 @@ const features = [
   { id: "dashboard", files: ["dashboard.js"] }, // discovered from the import
 ];
 let calls = 0, patch;
-const check = async (fix, during, findings = []) => runFeatureReview(project, { ...options, fixes: fix ? [fix] : [] }, async file => {
+const check = async (fix, during, findings = [], gaps = []) => runFeatureReview(project, { ...options, fixes: fix ? [fix] : [] }, async file => {
   const context = JSON.parse(fs.readFileSync(file));
   calls++;
   patch = fs.readFileSync(context.change_evidence, "utf8");
   during?.();
   return { provenance: { provider: "codex" }, report: {
     summary: "Inspected these files.", files_reviewed: context.files, features_reviewed: context.affected,
-    findings, prior_findings: [], verification_gaps: [],
+    findings, prior_findings: [], verification_gaps: gaps,
   } };
 });
 const status = () => Object.fromEntries(JSON.parse(run(process.execPath, path.join(kit, "pack/runtime/code-review.mjs"),
@@ -85,6 +85,24 @@ try {
   assert.equal(result.inbox, "REVIEWED");
   assert.equal(result.dashboard, "FAIL");
   assert.equal(work("report").engineering_quality.gate, "BLOCKED");
+
+  // An incomplete inspection must keep the last covered commit, including
+  // content added since the merge base that is no longer on disk.
+  git("rm", "-q", "email.js");
+  git("commit", "-qam", "remove email");
+  assert.equal((await check("email", null, [], ["Missing coverage."])).verdict, "VERIFICATION BLOCKED");
+  assert.match(patch, /-export const value = 1;/);
+  const deletion = patch;
+  assert.equal(status().email, "BLOCKED");
+  assert.equal((await check("email")).verdict, "FEATURES REVIEWED");
+  assert.equal(patch, deletion, "A blocked retry must still show the removed lines.");
+  // A fresh task has no covered revision. Both attempts use the merge base.
+  work("start", "--force", "--classification", "SMALL", "--pr-bound");
+  work("update", "--status", "IMPLEMENTING", "--agent", "worker");
+  assert.equal((await check("email", null, [], ["Missing coverage."])).verdict, "VERIFICATION BLOCKED");
+  assert.match(patch, /-export const value = 0;/);
+  assert.equal((await check("email")).verdict, "FEATURES REVIEWED");
+  assert.match(patch, /-export const value = 0;/);
   console.log("Feature review integration: PASS (nested and mixed dependencies, version reuse, stale evidence and scope)");
 } finally {
   fs.rmSync(project, { recursive: true, force: true });

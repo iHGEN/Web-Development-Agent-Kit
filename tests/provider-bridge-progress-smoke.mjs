@@ -170,11 +170,14 @@ const testingJobFile = path.join(jobsDir, "TASK-TESTING.json");
 const testing = (command, ...args) => JSON.parse(run(process.execPath, [
   progress, command, "--task-id", "TASK-TESTING", ...args
 ], { cwd: project }).stdout);
-testing("start", "--classification", "SMALL", "--local-only", "--token-budget", "100");
-testing("chunk-plan", "--chunks", JSON.stringify([
-  { id: "index", goal: "Test index", files: ["src/index.js"], check: "test" }
-]));
-testing("update", "--status", "TESTING");
+function startTesting(status, ...flags) {
+  testing("start", "--classification", "SMALL", "--local-only", "--token-budget", "100", ...flags);
+  testing("chunk-plan", "--chunks", JSON.stringify([
+    { id: "index", goal: "Test index", files: ["src/index.js"], check: "test" }
+  ]));
+  testing("update", "--status", status);
+}
+startTesting("TESTING");
 usageEnv.WEB_KIT_SUPERVISOR_ID = "bridge-testing-smoke";
 usageTurn("start", 100, 10, "testing-session");
 expectTokens(testingJobFile, 0, 0);
@@ -187,10 +190,53 @@ testing("update", "--status", "IMPLEMENTING", "--token-budget", "500");
 usageTurn("next", 310, 31, "testing-session");
 expectTokens(testingJobFile, 210, 21);
 assert(readJson(testingJobFile).metrics.ai_cycles === 1, "implementation cycle missing or repeated");
+// The provider's cumulative counters continue when --force starts a new job
+// under the same ID. Only manual usage in that instance offsets its delta.
+startTesting("IMPLEMENTING", "--force");
+usageTurn("replacement", 320, 32, "testing-session");
+expectTokens(testingJobFile, 10, 1);
+usageTurn("replacement", 320, 32, "testing-session");
+expectTokens(testingJobFile, 10, 1);
+usageTurn("replacement-next", 330, 33, "testing-session");
+expectTokens(testingJobFile, 20, 2);
+assert(testing("chunk-next").action === "WORK", "old usage exhausted the new job budget");
+const cycles = readJson(testingJobFile).metrics.ai_cycles;
 testing("cycle", "--kind", "testing", "--input-tokens", "6");
-usageTurn("manual", 320, 33, "testing-session");
-expectTokens(testingJobFile, 220, 23);
-assert(readJson(testingJobFile).metrics.ai_cycles === 2, "manual cycle counted twice");
+usageTurn("manual", 340, 35, "testing-session");
+expectTokens(testingJobFile, 30, 4);
+assert(readJson(testingJobFile).metrics.ai_cycles === cycles + 1, "manual cycle counted twice");
+const previousInstance = readJson(testingJobFile).instance_id;
+startTesting("IMPLEMENTING", "--force");
+const stale = spawnSync(process.execPath, [progress, "cycle", "--task-id", "TASK-TESTING",
+  "--expected-instance", previousInstance, "--usage-only", "--input-tokens", "50"],
+  { cwd: project, encoding: "utf8", windowsHide: true });
+assert(stale.status === 1 && /Task was replaced/.test(stale.stderr), "stale provider write was not rejected");
+expectTokens(testingJobFile, 0, 0);
+testing("cycle", "--kind", "testing", "--input-tokens", "6");
+usageTurn("replacement-manual", 350, 36, "testing-session");
+expectTokens(testingJobFile, 10, 1);
+assert(readJson(testingJobFile).metrics.ai_cycles === 1, "manual cycle before the first callback counted twice");
+
+// Replace the task between the bridge's read and its attempted cycle write.
+// A rejected callback still consumes that interval of the provider session.
+const replaceDuringCycle = path.join(usageEnv.CODEX_HOME, "replace.cjs");
+fs.writeFileSync(replaceDuringCycle, `
+  if (process.argv[2] === "cycle" && !process.argv.includes("--usage-only")) {
+    require("node:child_process").execFileSync(process.execPath, [process.argv[1], "start",
+      "--task-id", "TASK-TESTING", "--classification", "SMALL", "--local-only", "--force"]);
+  }
+`);
+const beforeOverlap = readJson(testingJobFile).instance_id;
+const previousOptions = usageEnv.NODE_OPTIONS;
+usageEnv.NODE_OPTIONS = '--require="' + replaceDuringCycle.replaceAll("\\", "/") + '"';
+usageTurn("overlap", 360, 37, "testing-session");
+if (previousOptions === undefined) delete usageEnv.NODE_OPTIONS;
+else usageEnv.NODE_OPTIONS = previousOptions;
+assert(readJson(testingJobFile).instance_id !== beforeOverlap, "replacement did not overlap the cycle");
+expectTokens(testingJobFile, 0, 0);
+testing("update", "--status", "IMPLEMENTING");
+usageTurn("after-overlap", 370, 38, "testing-session");
+expectTokens(testingJobFile, 10, 1);
 
 // Claude status-line bridge follows the same automatic implementation/prose behavior.
 run(process.execPath, [

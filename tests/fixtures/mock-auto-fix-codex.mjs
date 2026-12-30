@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 
 const args = process.argv.slice(2);
 const phase = process.env.WEB_KIT_REVIEW_PHASE;
+const verboseFailure = /^verbose-failure-(\d+)(-repeat)?$/.exec(process.env.WEB_KIT_REVIEW_TEST_MODE || "");
 const project = args[args.indexOf("-C") + 1];
 const sandbox = args[args.indexOf("--sandbox") + 1];
 const workerPrompt = args.at(-1);
@@ -33,7 +34,7 @@ emit({ type: "thread.started", thread_id: randomUUID() });
 if (phase === "fix") {
   const target = path.join(project, "src", "feature.js");
   if (process.env.WEB_KIT_REVIEW_TEST_MODE === "local-mode-only") fs.chmodSync(target, 0o755);
-  else fs.appendFileSync(target, "// verified patch from isolated fixing session\n");
+  else if (!verboseFailure) fs.appendFileSync(target, "// verified patch from isolated fixing session\n");
   if (process.env.WEB_KIT_REVIEW_TEST_MODE === "local-apply-rollback") {
     fs.appendFileSync(path.join(project, "src", "new.js"), "// second local fix\n");
   }
@@ -79,7 +80,12 @@ if (phase === "fix") {
       exit_code, aggregated_output: output,
     } });
   };
-  if (mode !== "no-tests") {
+  if (verboseFailure) {
+    // Keep the source and command fixed. Only the first error changes, before
+    // a large, identical log tail. The checkout path varies on every attempt.
+    const code = !verboseFailure[2] && path.basename(project) === "candidate-1" ? 429 : 503;
+    emitCheck("node --test", 1, `${project} error ${code}\n${"x".repeat(Number(verboseFailure[1]))}`);
+  } else if (mode !== "no-tests") {
     const goCommands = {
       "go-success": "go test -count=1 -json ./...",
       "go-verbose-success": "go test -count=1 -v ./...",
