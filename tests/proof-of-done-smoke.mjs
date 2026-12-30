@@ -30,7 +30,7 @@ console.log(process.argv.includes("exec") ? JSON.stringify({ type: "item.complet
 env.FAKE_SEEN = path.join(root, "seen.json"); env.FAKE_ANSWER = path.join(root, "answer.json");
 env.WEB_KIT_VALIDATOR_CLAUDE_BIN = fake; env.WEB_KIT_VALIDATOR_CODEX_BIN = fake;
 const answer = value => { fs.rmSync(env.FAKE_SEEN, { force: true }); fs.writeFileSync(env.FAKE_ANSWER, typeof value === "string" ? value : JSON.stringify(value)); };
-const pass = (evidence, id = "REQUEST", unfinished = []) => ({ requirements: [{ id, status: "PASS", reason: "found", evidence }], unfinished, summary: "checked" });
+const pass = (evidence, id = "REQUEST", unfinished = []) => ({ requirements: [...new Set([id, ...(id === "STEP" ? [] : ["REQUEST"])])].map(item => ({ id: item, status: "PASS", reason: "found", evidence })), unfinished, summary: "checked" });
 
 function newProject(name, { git = true, test = null } = {}) {
   const dir = path.join(root, name);
@@ -90,8 +90,9 @@ try {
 
   // 4. "I checked it, works" on a requirement brings in the validator.
   start(p, "CLAIM");
+  const second = [{ file: "src/login.js", quote: "// version two" }]; // Older lines in the same file prove nothing.
   p.ok("requirement-add", "--task-id", "CLAIM", "--id", "REQ-001", "--description", "Login page", "--acceptance", "/login shows a form");
-  write(p.dir, "src/login.js", login + "// v2\n");
+  write(p.dir, "src/login.js", login + "// version two\n");
   p.ok("check-run", "--task-id", "CLAIM", "--script", "test");
   p.ok("requirement-verify", "--task-id", "CLAIM", "--id", "REQ-001", "--result", "PASS", "--manual", "--evidence", "I checked it, works");
   assert.match(p.fail(...done("CLAIM")), /independent validator has not checked/);
@@ -103,7 +104,7 @@ try {
   assert(seen.args.includes("--restricted") && seen.args.includes("Read,Grep,Glob"), "validator was not read-only");
   assert(seen.input.includes("src/login.js") && !seen.input.includes("I checked it, works"), "validator was shown the builder's claim");
   // PASS with leftovers is not PASS.
-  answer(pass(quote, "REQ-001", [{ file: "src/login.js", quote: "// v2", problem: "submit does nothing" }]));
+  answer(pass(second, "REQ-001", [{ file: "src/login.js", quote: "// version two", problem: "submit does nothing" }]));
   assert.match(p.fail("validate-work", "--task-id", "CLAIM"), /submit does nothing/);
 
   // 5. The validator is checked too.
@@ -112,13 +113,14 @@ try {
     [pass([], "REQ-001"), /PASS without evidence/],
     [pass([{ file: "src/app.js", quote: "export const routes" }], "REQ-001"), /none of the evidence comes from a file this task changed/],
     [pass([{ file: "../outside.js", quote: "anything at all" }], "REQ-001"), /quoted text that is not in/],
-    [pass(quote, "REQ-999"), /no answer/], ["Looks good to me!", /did not return the required JSON/], ["crash", /not signed in/]]) {
+    [pass(quote, "REQ-001"), /added or removed/],
+    [pass(second, "REQ-999"), /no answer/], ["Looks good to me!", /did not return the required JSON/], ["crash", /not signed in/]]) {
     answer(bad);
     assert.match(p.fail("validate-work", "--task-id", "CLAIM"), expected);
     p.fail(...done("CLAIM"));
   }
   env.FAKE_TOUCH = path.join(p.dir, "src/login.js");
-  answer(pass(quote, "REQ-001"));
+  answer(pass(second, "REQ-001"));
   assert.match(p.fail("validate-work", "--task-id", "CLAIM"), /changed while it was being validated/);
   delete env.FAKE_TOUCH;
   p.ok("check-run", "--task-id", "CLAIM", "--script", "test");
@@ -185,8 +187,8 @@ try {
   h.ok("check-run", "--task-id", "TEAM", "--script", "test");
   answer(pass([{ file: "src/api.js", quote: "return verify(user.hash, password)" }], "STEP"));
   assert.equal(h.ok(...pass2()).status, "VERIFIED");
-  write(h.dir, "src/page.js", "export const page = 'form';\n"); // The next agent may start at once.
-  h.ok("update", "--task-id", "TEAM", "--status", "IMPLEMENTING", "--agent", "frontend");
+  h.ok("update", "--task-id", "TEAM", "--status", "IMPLEMENTING", "--agent", "frontend"); // Take over first, then edit.
+  write(h.dir, "src/page.js", "export const page = 'form';\n");
   // The next step covers only its own files, and honest unfinished work is labelled.
   const honest = h.ok("handoff", "--task-id", "TEAM", "--from", "frontend", "--to", "backend", "--unfinished", "The form does not submit");
   assert.deepEqual([honest.status, honest.files], ["UNFINISHED", ["src/page.js"]]);
@@ -392,6 +394,230 @@ try {
     assert.match(say("API is finished."), /API is not proven/);
     as("one", () => start(q, "CART")); as("two", () => start(q, "MENU"));
     assert.match(say("The work is finished.", "one"), /CART is not proven/); assert.match(say("The work is finished.", "two"), /MENU is not proven/);
+  });
+
+  // Second and third review rounds.
+  const reply = (...items) => ({ requirements: items.map(([id, status, evidence = [], reason = "seen"]) => ({ id, status, reason, evidence })), unfinished: [], summary: "checked" });
+  const prompt = () => { const input = JSON.parse(fs.readFileSync(env.FAKE_SEEN, "utf8")).input; return JSON.parse(input.slice(input.indexOf("EVIDENCE:") + 9)); };
+  const takeover = (q, id, agent, status = "IMPLEMENTING") => ["update", "--task-id", id, "--status", status, "--agent", agent];
+  const delayed = async (q, args, meanwhile) => {
+    const wait = path.join(root, "gate-" + Math.random().toString(36).slice(2));
+    const child = spawn(process.execPath, [path.join(q.dir, ".agent-core/bin/work-progress.mjs"), ...args, "--project", q.dir], { cwd: q.dir, env: { ...env, FAKE_WAIT: wait }, windowsHide: true });
+    let output = ""; for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output += chunk; });
+    const closed = new Promise(resolve => child.once("close", resolve));
+    try {
+      for (let i = 0; i < 800 && !fs.existsSync(wait + ".started"); i++) await new Promise(resolve => setTimeout(resolve, 25));
+      assert(fs.existsSync(wait + ".started"), "the delayed validator never started: " + output);
+      meanwhile();
+    } finally { fs.writeFileSync(wait, ""); }
+    return { code: await closed, output };
+  };
+
+  await finding("F002 forced implementation records nobody", () => {
+    const q = newProject("r2-f002", { test: "node -e 0" });
+    start(q, "T"); q.ok("update", "--task-id", "T", "--status", "TESTING", "--agent", "backend");
+    for (const kind of ["routing", "prose"]) q.ok("cycle", "--task-id", "T", "--kind", kind);
+    assert.deepEqual([q.job("T").status, q.job("T").implementation.last_author], ["IMPLEMENTING", "backend"]);
+    write(q.dir, "src/api.js", api);
+    assert.match(q.fail(...takeover(q, "T", "frontend", "FIXING")), /cannot take over from backend/);
+    q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--unfinished", "page");
+    q.ok(...takeover(q, "T", "frontend", "FIXING")); write(q.dir, "src/page.js", "export const page = 1;\n"); check(q, "T");
+    assert.match(q.fail(...done("T")), /independent validator has not checked/);
+    // The same forced step cannot push a second agent into coding either.
+    begin(q, "U"); write(q.dir, "src/api.js", api + "// u\n");
+    q.ok("update", "--task-id", "U", "--status", "TESTING", "--agent", "tester");
+    for (const kind of ["routing", "prose"]) q.ok("cycle", "--task-id", "U", "--kind", kind);
+    assert.notEqual(q.job("U").status, "IMPLEMENTING"); assert.match(q.job("U").next_action, /cannot take over from backend/);
+    // Editing without ever entering an implementation phase still makes you the builder.
+    start(q, "V"); q.ok("update", "--task-id", "V", "--status", "TESTING", "--agent", "backend");
+    write(q.dir, "src/api.js", api + "// v\n");
+    assert.match(q.fail(...takeover(q, "V", "frontend", "FIXING")), /cannot take over from backend/);
+  });
+  await finding("F002 planning documents are not implementation", () => {
+    const q = newProject("r2-plan", { test: "node -e 0" });
+    for (const [id, file, blocked] of [["DOC", "docs/spec.md", false], ["CODE", "src/early.js", true]]) {
+      start(q, id); q.ok("update", "--task-id", id, "--status", "DISCOVERING", "--agent", "planner"); write(q.dir, file, "export const text = '" + id + "';\n");
+      if (blocked) assert.match(q.fail(...takeover(q, id, "backend")), /cannot take over from planner/); else q.ok(...takeover(q, id, "backend"));
+    }
+  });
+  await finding("an unrelated update is not a takeover, and a later PR inherits open work", () => {
+    const q = newProject("r2-late", { test: "exit 1" });
+    begin(q, "T"); write(q.dir, "src/api.js", api); check(q, "T");
+    q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--unfinished", "form is missing"); q.ok("update", "--task-id", "T", "--pr-bound");
+    assert.equal(q.job("T").implementation.last_author, "backend"); assert.match(JSON.stringify(q.job("T").quality.known_findings), /form is missing/);
+    assert.match(q.ok("report", "--task-id", "T").engineering_quality.blockers.join(" "), /'test' last ended FAIL/);
+  });
+  await finding("secrets stay out of snapshots and prompts", () => {
+    const q = newProject("r2-secret"); write(q.dir, ".env", "KEY=supersecretvalue1\n"); start(q, "T");
+    write(q.dir, ".env", "KEY=supersecretvalue2\n"); write(q.dir, "src/api.js", api); answer(pass(step)); q.ok("validate-work", "--task-id", "T");
+    assert(!fs.readFileSync(env.FAKE_SEEN, "utf8").includes("supersecret"));
+    const kept = path.join(q.dir, ".agent-core/state/snapshots"); for (const name of fs.existsSync(kept) ? fs.readdirSync(kept) : []) assert(!fs.readFileSync(path.join(kept, name), "utf8").includes("supersecret"));
+  });
+  await finding("F013 shared packages outside a nested installation", () => {
+    const repoDir = path.join(root, "mono"); const app = path.join(repoDir, "apps/web");
+    write(repoDir, "packages/shared/api.js", "module.exports = 'v1';\n");
+    write(app, "package.json", JSON.stringify({ name: "web", scripts: { test: "node check.cjs" } }));
+    write(app, "check.cjs", "require('../../packages/shared/api.js') === 'v3' && process.exit(1);\n"); write(app, "src/app.js", "module.exports = 1;\n");
+    assert.equal(exec("git", ["init", "-q", "-b", "main"], { cwd: repoDir }).status, 0);
+    assert.equal(exec(process.execPath, [path.join(repo, "scripts/agent-kit.mjs"), "install", app], { cwd: repo }).status, 0); commit(repoDir);
+    const call = args => exec(process.execPath, [path.join(app, ".agent-core/bin/work-progress.mjs"), ...args, "--project", app], { cwd: app });
+    const q = { dir: app, ok: (...a) => { const x = call(a); assert.equal(x.status, 0, x.stderr + x.stdout); return JSON.parse(x.stdout); }, fail: (...a) => { const x = call(a); assert.notEqual(x.status, 0, "should fail: " + a.join(" ")); return x.stderr + x.stdout; },
+      job: id => JSON.parse(fs.readFileSync(path.join(app, ".agent-core/state/jobs", id + ".json"), "utf8")) };
+    begin(q, "T"); assert.match(q.fail(...done("T")), /No project file has changed/); // Kit state is not work.
+    write(repoDir, "packages/shared/api.js", "module.exports = 'v2';\n"); assert.equal(check(q, "T").status, "PASS");
+    write(repoDir, "packages/shared/api.js", "module.exports = 'v3';\n"); assert.match(q.fail(...done("T")), /Tests have not passed on the current code/);
+    assert.equal(check(q, "T").status, "FAIL");
+    write(repoDir, "packages/shared/api.js", "module.exports = 'v4';\n"); check(q, "T");
+    answer(reply(["STEP", "PASS", [{ file: "packages/shared/api.js", quote: "module.exports = 'v4'" }]]));
+    assert.equal(q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--step", "shared API", "--file", "packages/shared/api.js").status, "VERIFIED");
+    assert.deepEqual(prompt().files_changed.map(item => item.file), ["packages/shared/api.js"]); assert.match(prompt().patch, /v4/);
+    q.ok(...takeover(q, "T", "frontend")); write(app, "src/app.js", "module.exports = 'page two';\n"); check(q, "T");
+    answer(reply(["STEP", "PASS", [{ file: "apps/web/src/app.js", quote: "module.exports = 'page two'" }]]));
+    q.ok("handoff", "--task-id", "T", "--from", "frontend", "--to", "backend", "--step", "page", "--file", "src/app.js"); // Paths inside the app work too.
+  });
+  await finding("F003 prompt names the check ID instead of the script", () => {
+    const q = newProject("r2-f003");
+    write(q.dir, "package.json", JSON.stringify({ name: "x", scripts: { lint: "node -e 0", "test:unit": "node -e 0", "test:integration": "node -e process.exit(1)" } })); commit(q.dir);
+    begin(q, "T"); q.ok("check-require", "--task-id", "T", "--id", "test:integration", "--script", "lint"); write(q.dir, "src/api.js", api);
+    q.ok("check-run", "--task-id", "T", "--check", "test:integration"); check(q, "T", "test:unit");
+    const seen = () => prompt().checks_executed_by_the_kit;
+    const honest = () => { assert.deepEqual(seen().map(item => [item.check_id, item.executed]).sort(), [["test:integration", "npm run lint"], ["test:unit", "npm run test:unit"]]); };
+    answer(pass(step)); q.ok("validate-work", "--task-id", "T"); honest();
+    answer(pass(step, "STEP")); q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--step", "API"); honest();
+  });
+  await finding("F004 older validation clears a newer failure", async () => {
+    const q = newProject("r2-f004", { test: "node -e 0" });
+    start(q, "T"); write(q.dir, "src/api.js", api); check(q, "T"); answer(pass(step));
+    const old = await delayed(q, ["validate-work", "--task-id", "T"], () => {
+      q.ok("requirement-add", "--task-id", "T", "--id", "REQ-001", "--description", "route", "--acceptance", "route");
+      q.ok("requirement-verify", "--task-id", "T", "--id", "REQ-001", "--result", "PASS", "--check-script", "test", "--evidence", "ok");
+      answer(reply(["REQUEST", "PASS", step], ["REQ-001", "FAIL", [], "route is missing"])); q.fail("validate-work", "--task-id", "T"); answer(pass(step));
+    });
+    assert.notEqual(old.code, 0, old.output); assert.match(q.fail(...done("T")), /route is missing/);
+    answer(reply(["REQUEST", "PASS", step], ["REQ-001", "PASS", step])); q.ok("validate-work", "--task-id", "T"); q.ok(...done("T"));
+    // The reverse order: a late failure is never thrown away.
+    start(q, "U"); write(q.dir, "src/api.js", api + "// u\n"); check(q, "U"); const fresh = [{ file: "src/api.js", quote: "return 1; } // u" }];
+    answer(reply(["REQUEST", "FAIL", [], "still broken"]));
+    await delayed(q, ["validate-work", "--task-id", "U"], () => { answer(pass(fresh)); q.ok("validate-work", "--task-id", "U"); answer(reply(["REQUEST", "FAIL", [], "still broken"])); });
+    assert.match(q.fail(...done("U")), /still broken/);
+  });
+  await finding("F005 handoff history restores an old approval", () => {
+    const q = newProject("r2-f005", { test: "node -e 0" });
+    begin(q, "T"); write(q.dir, "src/api.js", api); check(q, "T"); answer(pass(step)); q.ok("validate-work", "--task-id", "T");
+    q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--unfinished", "build the missing page"); q.ok(...takeover(q, "T", "frontend"));
+    for (let i = 0; i < 51; i++) q.fail("handoff", "--task-id", "T", "--from", "frontend", "--to", "backend", "--step", "page", "--file", "missing.js");
+    assert.match(q.fail(...done("T")), /changed after validation/);
+    answer(pass(step)); assert.match(q.fail("validate-work", "--task-id", "T"), /HANDOFF-1: the validator gave no answer/); assert.match(JSON.stringify(prompt()), /build the missing page/);
+  });
+  await finding("F006 transfers after a failed check", async () => {
+    const q = newProject("r2-f006", { test: "node check.cjs" });
+    write(q.dir, "check.cjs", "process.exit(process.env.FAKE_TEST_FAIL ? 1 : 0);\n"); commit(q.dir); exec("git", ["checkout", "-qb", "feat/x"], { cwd: q.dir });
+    const guard = (id, ...args) => { const x = exec(process.execPath, [path.join(q.dir, ".agent-core/rules/scope-guard.mjs"), ...args, "--task-id", id], { cwd: q.dir }); assert.equal(x.status, 0, x.stderr + x.stdout); };
+    start(q, "S"); guard("S", "start", "--base", "main", "--intent", "api", "--allow", "src/app.js");
+    q.ok(...takeover(q, "S", "backend")); write(q.dir, "src/app.js", "export const app = 'changed';\n"); write(q.dir, "outside.js", "export {};\n");
+    const open = ["handoff", "--task-id", "S", "--from", "backend", "--to", "frontend", "--unfinished", "form"];
+    assert.match(q.fail(...open), /[Ss]cope/); assert.equal(q.job("S").current_agent, "backend"); q.fail(...takeover(q, "S", "frontend"));
+    fs.rmSync(path.join(q.dir, "outside.js")); q.ok(...open); q.ok(...takeover(q, "S", "frontend"));
+    // A test that fails while the reviewer is reading.
+    const n = newProject("r2-f006b", { test: "node check.cjs" }); write(n.dir, "check.cjs", "process.exit(process.env.FAKE_TEST_FAIL ? 1 : 0);\n"); commit(n.dir);
+    begin(n, "D"); write(n.dir, "src/api.js", api); check(n, "D"); answer(pass(step, "STEP"));
+    const send = ["handoff", "--task-id", "D", "--from", "backend", "--to", "frontend", "--step", "API"];
+    const flaky = () => { env.FAKE_TEST_FAIL = "1"; try { assert.equal(check(n, "D").status, "FAIL"); } finally { delete env.FAKE_TEST_FAIL; } };
+    const late = await delayed(n, send, flaky); assert.notEqual(late.code, 0); assert.equal(n.job("D").current_agent, "backend");
+    // Verified, then broken before the next agent takes over: by a failed rerun, or by an edit.
+    check(n, "D"); n.ok(...send); flaky(); assert.match(n.fail(...takeover(n, "D", "frontend")), /last ended FAIL/);
+    check(n, "D"); write(n.dir, "src/api.js", "syntax error(\n"); assert.match(n.fail(...takeover(n, "D", "frontend")), /changed after/);
+    write(n.dir, "src/api.js", api); check(n, "D"); n.ok(...takeover(n, "D", "frontend"));
+  });
+  await finding("F011 review-only claims implementation", () => {
+    const q = newProject("r2-f011");
+    q.ok("start", "--task-id", "R", "--classification", "SMALL", "--review-only"); q.ok("update", "--task-id", "R", "--status", "REVIEWING", "--agent", "reviewer");
+    for (const claim of [["--files-changed", "1"], ["--implementation-total", "1", "--implementation-completed", "1"], ["--tests-added", "1"], ["--active", "login"]]) assert.match(q.fail("update", "--task-id", "R", ...claim), /review-only/i);
+    write(q.dir, "src/app.js", "export const edited = 1;\n"); assert.match(q.fail(...done("R")), /src\/app\.js/);
+    write(q.dir, "src/app.js", "export const routes = [];\n"); q.ok(...done("R"));
+  });
+  await finding("F012 named task belongs to another session", () => {
+    const q = newProject("r2-f012", { test: "node -e 0" });
+    const as = (session, id) => { env.CLAUDE_CODE_SESSION_ID = session; try { start(q, id); } finally { delete env.CLAUDE_CODE_SESSION_ID; } };
+    as("one", "API"); as("two", "THEME");
+    const say = (message, session) => { const x = exec(process.execPath, [path.join(q.dir, ".agent-core/bin/stop-gate.mjs")], { cwd: q.dir, input: JSON.stringify({ cwd: q.dir, session_id: session, last_assistant_message: message }) }); return x.stdout ? JSON.parse(x.stdout).reason : null; };
+    const crossed = say("API is finished.", "two"); assert(crossed && !/API|THEME/.test(crossed), "a conflicting claim named a task: " + crossed);
+    assert.match(say("API is finished.", "one"), /API is not proven/);
+  });
+  await finding("F014 report calls stale proof current", () => {
+    const q = newProject("r2-f014", { test: "node -e 0" });
+    write(q.dir, "app.mts", "export const v = 1;\n"); commit(q.dir); start(q, "T"); write(q.dir, "app.mts", "export const v = 2;\n"); check(q, "T"); q.ok(...done("T"));
+    const live = () => { const e = q.ok("report", "--task-id", "T").engineering_quality; return [e.gate, e.current_source_freshness, e.executed_checks[0].source_current]; };
+    assert.deepEqual(live(), ["PASS", "CURRENT", true]); write(q.dir, "app.mts", "export const v = 3;\n"); assert.deepEqual(live(), ["PASS", "STALE", false]);
+  });
+  await finding("F015 failed check disappears", () => {
+    const q = newProject("r2-f015");
+    write(q.dir, "package.json", JSON.stringify({ name: "x", scripts: { lint: "node lint.cjs", "test:unit": "node -e 0", "test:integration": "node it.cjs" } }));
+    write(q.dir, "it.cjs", "process.exit(1);\n"); write(q.dir, "lint.cjs", "process.exit(0);\n"); commit(q.dir);
+    start(q, "T"); q.ok("check-require", "--task-id", "T", "--id", "suite", "--script", "test:integration"); write(q.dir, "src/api.js", api);
+    q.ok("check-run", "--task-id", "T", "--check", "suite"); check(q, "T", "test:unit"); q.ok("check-require", "--task-id", "T", "--id", "suite", "--script", "lint"); q.ok("check-run", "--task-id", "T", "--check", "suite");
+    assert.match(q.fail(...done("T")), /test:integration/);
+    for (let i = 0; i < 51; i++) check(q, "T", "test:unit");
+    q.ok("check-run", "--task-id", "T", "--check", "suite"); assert.match(q.fail(...done("T")), /test:integration/);
+    write(q.dir, "it.cjs", "process.exit(0);\n"); for (const name of ["test:integration", "test:unit"]) check(q, "T", name); q.ok("check-run", "--task-id", "T", "--check", "suite"); q.ok(...done("T"));
+    // A command that never started cannot be rerun, so a reviewer decides instead of the task being stuck.
+    start(q, "TYPO"); q.ok("check-require", "--task-id", "TYPO", "--id", "c", "--command", "no-such-command-here"); write(q.dir, "src/api.js", api + "// t\n");
+    assert.equal(q.ok("check-run", "--task-id", "TYPO", "--check", "c").status, "FAIL"); q.ok("check-require", "--task-id", "TYPO", "--id", "c", "--script", "lint");
+    q.ok("check-run", "--task-id", "TYPO", "--check", "c"); check(q, "TYPO", "test:unit"); assert.match(q.fail(...done("TYPO")), /independent validator has not checked/);
+    answer(pass([{ file: "src/api.js", quote: "return 1; } // t" }])); q.ok("validate-work", "--task-id", "TYPO"); assert.match(JSON.stringify(prompt()), /no-such-command-here/); q.ok(...done("TYPO"));
+  });
+  await finding("F016 validator failure outside the registered list", () => {
+    const q = newProject("r2-f016", { test: "node -e 0" });
+    start(q, "T", "SMALL", "--request", "Add login and reset routes"); q.ok("requirement-add", "--task-id", "T", "--id", "REQ-001", "--description", "login", "--acceptance", "login");
+    write(q.dir, "src/api.js", api); check(q, "T"); q.ok("requirement-verify", "--task-id", "T", "--id", "REQ-001", "--result", "PASS", "--manual", "--evidence", "ok");
+    answer(reply(["REQ-001", "PASS", step], ["REQUEST", "PASS", step], ["REQ-002", "FAIL", [], "reset route is missing"])); assert.match(q.fail("validate-work", "--task-id", "T"), /reset route is missing/); q.fail(...done("T"));
+    answer(reply(["REQ-001", "PASS", step])); assert.match(q.fail("validate-work", "--task-id", "T"), /REQUEST: the validator gave no answer/); // The whole request, not only the listed part.
+    answer(reply(["REQ-001", "PASS", step], ["REQUEST", "PASS", step], ["EXTRA", "PASS", step])); assert.match(q.fail("validate-work", "--task-id", "T"), /EXTRA/);
+    answer(reply(["REQ-001", "PASS", step], ["REQUEST", "PASS", step])); q.ok("validate-work", "--task-id", "T"); q.ok(...done("T"));
+  });
+  await finding("F017 step patch repeats earlier work", () => {
+    for (const git of [true, false]) {
+      const q = newProject("r2-f017-" + git, { git, test: "node -e 0" });
+      write(q.dir, "src/dirty.js", "const keep = 1;\nconst startedHere = 'dirty';\n"); begin(q, "T"); write(q.dir, "src/api.js", api); check(q, "T");
+      const route = pass(step, "STEP"); answer(route); q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--step", "route"); q.ok(...takeover(q, "T", "frontend"));
+      write(q.dir, "src/api.js", api + "// only a comment\n"); check(q, "T"); answer(route);
+      const again = ["handoff", "--task-id", "T", "--from", "frontend", "--to", "backend", "--step", "route"];
+      assert.match(q.fail(...again), /added or removed/); // The first agent's line cannot prove the second agent's step.
+      const added = prompt().patch.split("\n").filter(line => line.startsWith("+")); assert.deepEqual(added, ["+// only a comment"]);
+      answer(pass([{ file: "src/api.js", quote: "// only a comment" }], "STEP")); q.ok(...again); q.ok(...takeover(q, "T", "backend"));
+      write(q.dir, "src/dirty.js", "const keep = 1;\n"); check(q, "T"); answer(pass([{ file: "src/dirty.js", quote: "const startedHere = 'dirty'" }], "STEP"));
+      q.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--step", "cleanup"); assert.match(prompt().patch, /^-const startedHere/m);
+    }
+  });
+  await finding("F018 files too short or impossible to quote", () => {
+    const q = newProject("r2-f018"); write(q.dir, ".nvmrc", "20\n"); write(q.dir, "logo.png", Buffer.from([1, 0, 2])); commit(q.dir);
+    start(q, "T"); write(q.dir, ".nvmrc", "22\n");
+    for (const [quote, expected] of [["21", false], ["2", false], ["20", true], ["22", true]]) { answer(pass([{ file: ".nvmrc", quote }])); if (expected) q.ok("validate-work", "--task-id", "T"); else assert.match(q.fail("validate-work", "--task-id", "T"), /quoted text that is not in/); }
+    q.ok(...done("T"));
+    start(q, "IMG"); write(q.dir, "logo.png", Buffer.from([1, 0, 3]));
+    answer(pass([{ file: ".nvmrc", quote: "changed file: .nvmrc" }])); q.fail("validate-work", "--task-id", "IMG");
+    answer(pass([{ file: "logo.png", quote: "changed file: logo.png" }])); q.ok("validate-work", "--task-id", "IMG");
+  });
+  await finding("F019 agent names that cannot be handed over", () => {
+    const q = newProject("r2-f019", { test: "node -e 0" });
+    start(q, "T"); assert.match(q.fail(...takeover(q, "T", "Backend Developer")), /backend-developer/); q.fail(...takeover(q, "T", "B"));
+    q.ok(...takeover(q, "T", "backend-developer")); q.ok("handoff", "--task-id", "T", "--from", "backend-developer", "--to", "ui", "--unfinished", "x"); q.ok(...takeover(q, "T", "ui"));
+    // Names saved before this rule stay usable.
+    for (const [saved, fixed] of [["Backend Developer", "backend-developer"], ["B", "agent-b"]]) for (const rename of [true, false]) {
+      const id = (rename ? "R-" : "H-") + fixed; begin(q, id); const file = path.join(q.dir, ".agent-core/state/jobs", id + ".json");
+      const job = q.job(id); Object.assign(job, { current_agent: saved }); Object.assign(job.implementation, { last_author: saved, authors: [saved] }); fs.writeFileSync(file, JSON.stringify(job));
+      if (rename) { q.ok(...takeover(q, id, fixed)); assert.deepEqual(q.job(id).implementation.authors, [fixed]); }
+      else { q.ok("handoff", "--task-id", id, "--from", saved, "--to", "frontend", "--unfinished", "x"); q.ok(...takeover(q, id, "frontend")); }
+    }
+  });
+  await finding("F020 the same npm test must run twice", () => {
+    const q = newProject("r2-f020", { test: "node -e 0" });
+    write(q.dir, "package.json", JSON.stringify({ name: "x", scripts: { test: "node -e 0", lint: "node -e 0" } })); commit(q.dir);
+    for (const [id, args, counts] of [["A", ["test"], true], ["B", ["run", "test"], true], ["C", ["run", "lint"], false], ["D", ["test", "--", "extra"], false], ["E", ["--version"], false]]) {
+      start(q, id); write(q.dir, "src/api.js", api + "// " + id + "\n");
+      q.ok("check-require", "--task-id", id, "--id", "check", "--command", "npm", ...args.flatMap(value => ["--arg", value])); assert.equal(q.ok("check-run", "--task-id", id, "--check", "check").status, "PASS");
+      if (counts) q.ok(...done(id)); else assert.match(q.fail(...done(id)), /Tests have not passed/);
+    }
   });
   assert.deepEqual(broken, []);
   console.log("Proof of done smoke test passed.");

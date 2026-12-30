@@ -9,7 +9,9 @@ import { captureReviewSnapshot, reviewContextDigest, validateReviewArtifact,
   readSpecificationFile as relativeSafeFile, specificationDigest as specDigest } from "./review-contract.mjs";
 import { resolveCheckCommand } from "./check-command.mjs";
 import { assertSpecKitArtifactsCurrent } from "./speckit-artifacts.mjs";
-import { captureBaseline, contractDigest, executedScript, measureChanges, proofReasons, reportOpenItems, validationReasons } from "./proof-of-done.mjs";
+import { captureBaseline, contractDigest, executedScript, executionReasons, measureChanges, openChecks, proofReasons, recordOutcome,
+  reportOpenItems, resolveNamedFile, validationReasons } from "./proof-of-done.mjs";
+import { sameAgent, validAgent } from "./task-ownership.mjs";
 import { requirementsForStep, validateWork } from "./work-validator.mjs";
 
 // Runtime and deployment inputs, not just conventional JS/TS suffixes.
@@ -257,6 +259,32 @@ function executedCheckCurrent(check, digest, scope, prBound, task = null) {
     && (!prBound || (scope.status === "PASS" && check.change_digest === scope.change_digest));
 }
 
+// Why the code as it is now is not safe to build on. An openly unfinished step
+// has to stay inside the task's scope but does not have to pass its checks yet.
+export function transferReasons(job, project, unfinished = false) {
+  const quality = ensureQuality(job);
+  const prBound = job.pr_bound === true;
+  const scope = scopeState(project, job.task_id, prBound);
+  const reasons = ["PASS", "NOT_REQUIRED"].includes(scope.status) ? [] : [`Scope guard ${scope.status}: ${scope.reason || "inspect the current change."}`];
+  if (unfinished) return reasons;
+  const digest = sourceDigest(project);
+  const task = taskDigest(job, project);
+  for (const required of quality.required_checks) {
+    if (!executedCheckCurrent(lastRequired(quality, required), digest, scope, prBound, task)) {
+      reasons.push(`Required check '${required.id}' has not passed on the current code. Run: check-run --task-id ${job.task_id} --check ${required.id}`);
+    }
+  }
+  return [...reasons, ...executionReasons({ job, digest, task, checks: lastChecks(quality), scripts: packageScripts(project) }).reasons];
+}
+// A review-only task promised to change nothing, so a changed project cannot be closed as one.
+function reviewOnlyEdits(job, project) {
+  if (job.proof?.reason !== "review-only" || !job.proof.baseline) return [];
+  try {
+    const files = measureChanges(project, job.proof.baseline).files.map(change => change.file);
+    return files.length ? [`Files changed during this review-only task: ${files.slice(0, 5).join(", ")}. If this task changed them, start an implementation task. If someone else did, review the current code in a new review-only task.`] : [];
+  } catch { return []; }
+}
+
 export function evaluateQuality(job, project) {
   const quality = ensureQuality(job);
   const acceptanceReasons = [];
@@ -279,14 +307,16 @@ export function evaluateQuality(job, project) {
   // PR-bound work has its own diff, check and reviewer gate below. Every other
   // task that changes code must prove the change instead of describing it.
   const proof = job.proof?.required === true && !prBound;
-  if (!formal && !contract && !proof && scope.status === "NOT_REQUIRED") return {
+  const edits = reviewOnlyEdits(job, project);
+  acceptanceReasons.push(...edits);
+  if (!formal && !contract && !proof && !edits.length && scope.status === "NOT_REQUIRED") return {
     ok: true, reasons: [], requirements_ok: null, requirements_reasons: [],
     required: false, verified: 0, total: 0, scope_status: "NOT_REQUIRED", change_digest: null,
     review_artifact_current: null,
   };
   let digest;
   let task = null;
-  if (formal || contract || prBound || proof) {
+  if (formal || contract || prBound || proof || edits.length) {
     try { digest = sourceDigest(project); task = taskDigest(job, project); }
     catch (error) { acceptanceReasons.push("Unable to fingerprint current source: " + error.message); }
   }
@@ -317,7 +347,10 @@ export function evaluateQuality(job, project) {
     changes = result.changes;
     reasons.push(...result.reasons);
     // An optional review may be absent, but a failure it reported stays open until a review passes.
-    if (result.needsValidator || (changes?.files.length && quality.work_validation?.open_failure)) reasons.push(...validationReasons(job, changes, digest));
+    if (result.needsValidator || (changes?.files.length && quality.open_failure)) reasons.push(...validationReasons(job, changes, digest));
+  }
+  if (prBound && job.proof?.required) {
+    for (const check of openChecks(quality, scripts).blocking) reasons.push(`Check '${executedScript(check) || check.command}' last ended ${check.status} and has not passed since.`);
   }
   if (formal || prBound) {
     const relevant = Object.keys(scripts).filter((s) => /^(test([:_-].*)?|build|lint|typecheck|type-check)$/.test(s));
@@ -364,9 +397,11 @@ export function evaluateQuality(job, project) {
     requirements_reasons: acceptanceReasons,
     required: formal || contract || prBound || proof,
     files_changed: changes ? changes.files.map(change => change.file) : null,
-    verified: quality.requirements.filter((r) => r.verification?.status === "PASS" && r.verification?.source_digest === digest).length,
+    verified: quality.requirements.filter((r) => r.verification?.status === "PASS" && r.verification?.source_digest === digest
+      && (task === null || r.verification?.task_digest === task)).length,
     total: quality.requirements.length,
     source_digest: digest || null,
+    task_digest: task,
     scope_status: scope.status,
     change_digest: scope.change_digest || null,
     review_artifact_current: reviewArtifactCurrent,
@@ -395,6 +430,7 @@ function report(job, project) {
   const completion = job.status === "DONE" ? job.completion : null;
   const currentFreshness = completion?.source_digest && evaluation.source_digest
     ? (completion.source_digest === evaluation.source_digest
+      && (!completion.task_digest || completion.task_digest === evaluation.task_digest)
       && (!job.pr_bound || (completion.change_digest && completion.change_digest === evaluation.change_digest
         && evaluation.review_artifact_current === true))
       ? "CURRENT" : "STALE")
@@ -434,10 +470,12 @@ function report(job, project) {
         && Boolean(evaluation.change_digest)
         && quality.code_review.change_digest === evaluation.change_digest
         && evaluation.review_artifact_current === true) : null,
-      executed_checks: checks.map((c) => ({ script: c.script, status: c.status, exit_code: c.exit_code, elapsed_ms: c.elapsed_ms, source_current: c.source_digest === evaluation.source_digest })),
+      executed_checks: checks.map((c) => ({ script: c.script, status: c.status, exit_code: c.exit_code, elapsed_ms: c.elapsed_ms, source_current: c.source_digest === evaluation.source_digest && (!c.task_digest || c.task_digest === evaluation.task_digest) })),
+      open_checks: Object.values(quality.open_checks || {}),
       independent_review: quality.code_review.status,
       proof_of_done: job.proof ? { required: job.proof.required && !job.pr_bound, files_changed: evaluation.files_changed ?? null } : null,
       work_validation: quality.work_validation || null,
+      open_validation_failure: quality.open_failure || null,
       review_run: quality.review_attempt || null,
       review_report: quality.code_review.report_path || null,
       review_provenance: quality.code_review.provenance || null,
@@ -631,6 +669,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       // failure does. Record why nothing ran; never leave old success current.
       child = { status: null, error, stdout: "", stderr: "" };
     }
+    const neverStarted = Boolean(child.error) && child.status === null && !["ETIMEDOUT", "ENOBUFS"].includes(child.error.code);
     const fingerprint = sourceDigest(project);
     const scopeAfter = job.pr_bound ? scopeState(project, job.task_id, true) : null;
     const taskAfter = taskBefore ? measureChanges(project, job.proof.baseline) : null;
@@ -665,6 +704,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       if ((currentDefinition ? checkDefinitionDigest(currentDefinition) : null) !== definitionDigest) throw new Error("Required check definition changed during execution; rerun the current check.");
       latestQuality.checks.push(record);
       latestQuality.checks = latestQuality.checks.slice(-50);
+      if (latest.proof?.required) recordOutcome(latestQuality, record, neverStarted);
       latest.evidence.items.push({ kind: "executed-check", value: script + ": " + status, at: now() });
       latest.evidence.items = latest.evidence.items.slice(-200);
       try {
@@ -688,13 +728,14 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     if (!(minutes > 0 && minutes <= 60)) throw new Error("--timeout-minutes must be between 1 and 60.");
     const digest = sourceDigest(project);
     const contract = contractDigest(job);
+    const revision = Number(quality.validation_revision || 0);
     const early = proofReasons({ job, project, digest, checks: lastChecks(quality), scripts: packageScripts(project) });
     const result = early.reasons.length
       // No AI session is needed to reject work that did not happen or does not pass its tests.
       ? { status: "FAIL", kind: "measured", provider: null, reasons: early.reasons, requirements: [], unfinished: [], summary: "Rejected by measurement.", at: now() }
-      : validateWork({ job, project, changes: early.changes, checks: early.passing, provider: arg(args, "--provider") || "auto", timeout: minutes * 60000 });
+      : validateWork({ job, project, changes: early.changes, checks: early, provider: arg(args, "--provider") || "auto", timeout: minutes * 60000 });
     const record = { ...result, source_digest: digest, change_digest: early.changes?.digest || null, contract_digest: contract };
-    const reported = result.answered && result.status !== "PASS" ? { run_id: result.run_id, at: result.at, reasons: result.reasons } : null;
+    const reported = result.answered && result.status !== "PASS" ? { status: result.status, run_id: result.run_id, at: result.at, reasons: result.reasons } : null;
     if (sourceDigest(project) !== digest || (early.changes && measureChanges(project, job.proof.baseline).digest !== early.changes.digest)) {
       Object.assign(record, { status: "BLOCKED", reasons: ["The code changed while it was being validated. Run validate-work again."] });
     }
@@ -702,9 +743,15 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       const latest = getJob(project, args, loadJob);
       assertMutable(latest);
       if (latest.created_at !== job.created_at) throw new Error("The task was recreated while its work was being validated; the result was discarded.");
-      // Outages and measured rejections must not erase a failure that a reviewer reported.
-      record.open_failure = reported || (record.status === "PASS" ? null : ensureQuality(latest).work_validation?.open_failure || null);
-      ensureQuality(latest).work_validation = record;
+      const latestQuality = ensureQuality(latest);
+      const superseded = contractDigest(latest) !== contract || Number(latestQuality.validation_revision || 0) !== revision;
+      // A reviewer's objection is always kept. Anything else is worth recording only
+      // if it answers the current questions and no other result arrived meanwhile.
+      if (reported) latestQuality.open_failure = reported;
+      else if (superseded) throw new Error("The requirements, handoffs or validation result changed while this ran, so it was discarded. Run validate-work again.");
+      else if (record.status === "PASS") delete latestQuality.open_failure;
+      latestQuality.validation_revision = Number(latestQuality.validation_revision || 0) + 1;
+      latestQuality.work_validation = record;
       latest.evidence.items.push({ kind: "work-validation", value: record.status + (record.provider ? " by " + record.provider : " by measurement"), at: now() });
       latest.evidence.items = latest.evidence.items.slice(-200);
       try { writeJob(project, latest); break; }
@@ -714,15 +761,12 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
   } else if (command === "handoff") {
     if (!job.proof?.baseline) throw new Error("This task has no starting snapshot, so a handoff cannot be verified.");
     if (["--result", "--evidence"].some(name => args.some(value => value === name || value.startsWith(name + "=")))) throw new Error("handoff verifies the step itself; it does not accept a claimed result.");
-    const role = name => {
-      const value = String(arg(args, name) || "").trim();
-      if (!/^[a-zA-Z0-9._-]{2,100}$/.test(value)) throw new Error(name + " requires a role identifier.");
-      return value;
-    };
-    const from = role("--from");
-    const to = role("--to");
     const builder = job.implementation?.last_author || job.current_agent;
-    if (from !== builder) throw new Error(`--from must be the agent that did the work: ${builder || "none recorded"}.`);
+    const named = String(arg(args, "--from") || "").trim();
+    if (!builder || !sameAgent(builder, named)) throw new Error(`--from must be the agent that did the work: ${builder || "none recorded"}.`);
+    const from = builder;
+    const to = String(arg(args, "--to") || "").trim();
+    if (!validAgent(to)) throw new Error("--to requires an agent name of 2-100 letters, digits, '.', '_', ':' or '-'.");
     if (from === to) throw new Error("A handoff needs two different agents.");
     const unfinished = String(arg(args, "--unfinished") || "").trim();
     const step = String(arg(args, "--step") || "").trim();
@@ -735,32 +779,20 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     let nextBaseline = null;
     // The result belongs to this owner, this step and this position in the task's history.
     const lease = value => JSON.stringify([value.created_at, value.implementation?.last_author || value.current_agent, value.current_agent,
-      (value.handoffs || []).at(-1)?.id || null, (value.handoffs || []).at(-1)?.status || null, value.step_baseline || null]);
+      Number(value.handoff_seq || 0), Number(value.handoff_revision || 0), value.step_baseline || null]);
     const owned = lease(job);
-    const stepGate = latest => {
-      const latestQuality = ensureQuality(latest);
-      const digest = sourceDigest(project);
-      const scope = scopeState(project, latest.task_id, latest.pr_bound === true);
-      const task = taskDigest(latest, project);
-      const reasons = [];
-      if (!["PASS", "NOT_REQUIRED"].includes(scope.status)) reasons.push(`Scope guard ${scope.status}: ${scope.reason || "inspect the current change."}`);
-      for (const required of latestQuality.required_checks) {
-        if (!executedCheckCurrent(lastRequired(latestQuality, required), digest, scope, latest.pr_bound === true, task)) {
-          reasons.push(`Required check '${required.id}' has not passed on the current code. Run: check-run --task-id ${latest.task_id} --check ${required.id}`);
-        }
-      }
-      return reasons;
-    };
     if (unfinished) {
       // Honest, unfinished work may move on, but it travels with a clear label.
-      Object.assign(record, { status: "UNFINISHED", missing: unfinished, files: measureChanges(project, baseline).files.map(change => change.file) });
+      const reasons = transferReasons(job, project, true);
+      Object.assign(record, { status: reasons.length ? "REJECTED" : "UNFINISHED", missing: unfinished, reasons, files: measureChanges(project, baseline).files.map(change => change.file) });
     } else {
       const digest = sourceDigest(project);
       const early = proofReasons({ job, project, digest, checks: lastChecks(quality), scripts: packageScripts(project), baseline, since: `${from}'s step began` });
       const changed = new Set((early.changes?.files || []).map(change => change.file));
-      const reasons = [...early.reasons, ...(early.changes?.files.length ? stepGate(job) : []), ...claimed.filter(file => !changed.has(file)).map(file => `${from} says it changed ${file}, but that file did not change in this step.`)];
+      const reasons = [...new Set([...early.reasons, ...(early.changes?.files.length ? transferReasons(job, project) : []),
+        ...claimed.filter(file => !early.changes || !changed.has(resolveNamedFile(project, baseline, early.changes, file))).map(file => `${from} says it changed ${file}, but that file did not change in this step.`)])];
       const result = reasons.length ? { status: "FAIL", kind: "measured", provider: null, reasons, summary: "Rejected by measurement." }
-        : validateWork({ job, project, changes: early.changes, checks: early.passing, provider: arg(args, "--provider") || "auto", timeout: minutes * 60000, baseline, requirements: requirementsForStep(step, from) });
+        : validateWork({ job, project, changes: early.changes, checks: early, provider: arg(args, "--provider") || "auto", timeout: minutes * 60000, baseline, requirements: requirementsForStep(step, from) });
       if (early.changes && (sourceDigest(project) !== digest || measureChanges(project, baseline).digest !== early.changes.digest)) {
         Object.assign(result, { status: "BLOCKED", reasons: ["The code changed while the handoff was being verified. Run it again."] });
       }
@@ -772,13 +804,22 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       const latest = getJob(project, args, loadJob);
       assertMutable(latest);
       if (lease(latest) !== owned) throw new Error(`The task moved on while ${from}'s handoff was being verified, so this result was discarded. Current owner: ${latest.current_agent}.`);
-      if (record.status === "VERIFIED") {
-        const late = stepGate(latest);
+      if (record.status !== "REJECTED") {
+        const late = transferReasons(latest, project, Boolean(unfinished));
         if (late.length) { Object.assign(record, { status: "REJECTED", verdict: "FAIL", reasons: late }); nextBaseline = null; }
       }
+      latest.handoff_seq = Number(latest.handoff_seq || 0) + 1;
       latest.handoffs = [...(latest.handoffs || []), record].slice(-50);
       // A finished review cannot cover work that has just been passed on.
-      if (record.status !== "REJECTED") { invalidateReview(latest); reportOpenItems(latest); }
+      if (record.status !== "REJECTED") {
+        latest.handoff_revision = Number(latest.handoff_revision || 0) + 1;
+        const { digest: task, code_digest: code } = measureChanges(project, latest.proof.baseline);
+        latest.transfer = { id: record.id, from, to, status: record.status, task_digest: task, at: record.at };
+        Object.assign(latest, { holder_digest: task, holder_code_digest: code });
+        if (unfinished) latest.open_items = [...(latest.open_items || []), { id: record.id, from, missing: unfinished, at: record.at }];
+        invalidateReview(latest);
+        reportOpenItems(latest);
+      }
       latest.evidence.items.push({ kind: "handoff", value: `${from} -> ${to}: ${record.status}`, at: now() });
       latest.evidence.items = latest.evidence.items.slice(-200);
       if (record.status !== "REJECTED") {

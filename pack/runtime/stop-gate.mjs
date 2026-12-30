@@ -28,12 +28,15 @@ export function stopDecision(project, input) {
   // This session's own tasks first. Otherwise only tasks that no session is known to own.
   const mine = all.filter(job => input.session_id && job.sessions?.includes(input.session_id));
   let pool = mine.length ? mine : all.filter(job => !job.sessions?.length);
-  const named = pool.filter(job => mentions(message, job.task_id));
-  if (named.length) pool = named;
-  const open = pool.filter(job => OPEN.has(job.status) && (job.proof?.required || job.pr_bound));
-  if (!open.length) return null;
+  const tracked = job => OPEN.has(job.status) && (job.proof?.required || job.pr_bound);
+  // The task that Claude names outranks session ownership.
+  const named = all.filter(job => mentions(message, job.task_id));
+  if (named.length) pool = pool.filter(job => named.includes(job));
+  const open = pool.filter(tracked);
+  const conflict = named.length > 0 && !pool.length && named.some(tracked);
+  if (!open.length && !conflict) return null;
   // Never point at a task that may belong to someone else's work.
-  if (open.length > 1) return { decision: "block", reason: "Web Kit: you said the work is finished, but several tracked tasks are still open here and it is unclear which one you mean.\n"
+  if (conflict || open.length > 1) return { decision: "block", reason: "Web Kit: you said the work is finished, but it is unclear which tracked task you mean, or it belongs to another session.\n"
     + "If this was a tracked task, run work-progress.mjs report --task-id <your task> and finish what it lists. If it was not, say so and stop." };
   const task = open[0];
   const verdict = evaluateQuality(task, project);

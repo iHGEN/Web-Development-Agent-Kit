@@ -357,10 +357,10 @@ Agents sometimes report work they did not finish. Every new task now records a s
 
 | Check | Who decides |
 |---|---|
-| Files really changed since the task started | Measured from Git (or file contents without Git) |
+| Files really changed since the task started | Measured from the whole Git repository, including shared packages outside the app (or file contents without Git) |
 | Tests pass on the current code | Executed by Web Kit |
-| Each requirement is really implemented and connected | A separate read-only AI session |
-| The validator's evidence is real | Web Kit checks that every quoted line exists |
+| Each requirement, and the whole original request, is really implemented and connected | A separate read-only AI session |
+| The validator's evidence is real | Web Kit checks that every quoted line exists and that the change itself is quoted |
 
 ```bash
 node .agent-core/bin/work-progress.mjs start --task-id TASK-050 --classification MEDIUM --local-only \
@@ -369,7 +369,7 @@ node .agent-core/bin/work-progress.mjs check-run --task-id TASK-050 --script tes
 node .agent-core/bin/work-progress.mjs validate-work --task-id TASK-050
 ```
 
-`validate-work` prefers the assistant that is not running the command: Codex checks Claude's work, and Claude checks work started elsewhere. It needs a signed-in Codex or Claude Code (2.1.248 or later). Small single-agent tasks with a passing check do not need it, and PR-bound tasks keep using `code-review.mjs`. An administrator's managed Claude hooks still run in the validator session. These records are evidence, not a security boundary: someone who can edit `.agent-core/state` can alter them.
+`validate-work` prefers the assistant that is not running the command: Codex checks Claude's work, and Claude checks work started elsewhere. It needs a signed-in Codex or Claude Code (2.1.248 or later). Small single-agent tasks with a passing check do not need it, and PR-bound tasks keep using `code-review.mjs`. An administrator's managed Claude hooks still run in the validator session. To separate one agent's uncommitted work from the next, Web Kit keeps bounded text copies of files that were already modified in `.agent-core/state/snapshots`. Git ignores that folder, and files that usually hold secrets, such as `.env` and private keys, are left out of these copies and of the text sent to the validator. The read-only session can still open files in the repository. These records are evidence, not a security boundary: someone who can edit `.agent-core/state` can alter them.
 
 **Between agents.** An agent cannot pass on work it never did. The next agent is blocked until the step is verified or openly marked unfinished:
 

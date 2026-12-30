@@ -4,8 +4,9 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { createQuality, ensureQuality, assertSpecificationReady, evaluateQuality, invalidateReview, QUALITY_COMMANDS, runQualityCommand } from "./quality-pipeline.mjs";
-import { assertHandoff, captureBaseline, measureChanges, reportOpenItems, trackOwner } from "./proof-of-done.mjs";
+import { createQuality, ensureQuality, assertSpecificationReady, evaluateQuality, transferReasons, invalidateReview, QUALITY_COMMANDS, runQualityCommand } from "./quality-pipeline.mjs";
+import { captureBaseline, measureChanges, reportOpenItems } from "./proof-of-done.mjs";
+import { assertAgentName, assertImplementerRecorded, assertMayImplement, changeHolder, enterImplementation } from "./task-ownership.mjs";
 import { runSpecKitImport, assertSpecKitArtifactsCurrent } from "./speckit-handoff.mjs";
 
 const CLASSIFICATIONS = new Set(["SMALL", "MEDIUM", "LARGE"]);
@@ -344,6 +345,7 @@ function writeJob(project, job) {
       throw new Error("Concurrent job update detected: reload the latest task state before retrying.");
     }
     if (job.status === "DONE" && job.final_validation.status !== "PASS") throw new Error("Invariant violation: DONE requires final validation PASS.");
+    assertImplementerRecorded(job);
     if (IMPLEMENTATION_OR_LATER.has(job.status)) assertSpecKitArtifactsCurrent(project, job, { requirePlan: true });
     if (IMPLEMENTATION_OR_LATER.has(job.status) && job.quality?.required) assertSpecificationReady(job, project);
     if (IMPLEMENTATION_OR_LATER.has(job.status) && job.governance.plan_required) assertPlanReady(job);
@@ -355,6 +357,7 @@ function writeJob(project, job) {
         const snapshot = {
           completed_at: nowIso(),
           source_digest: verdict.source_digest,
+          task_digest: verdict.task_digest || null,
           change_digest: verdict.change_digest || null,
           files_changed: verdict.files_changed || null,
           proof_of_done: job.proof?.required ? "VERIFIED" : "NOT_APPLICABLE",
@@ -416,6 +419,9 @@ function prIntent(project, args) {
   const defaultBranch = remote.status === 0 ? remote.stdout.trim().replace(/^origin\//, "") : null;
   return defaultBranch ? branch !== defaultBranch : !["main", "master", "trunk", "develop"].includes(branch);
 }
+function reviewSnapshot(project) {
+  try { return captureBaseline(project, { keepText: false }); } catch { return null; }
+}
 function start(project, args) {
   const taskId = safeTaskId(getArg(args, "--task-id"));
   const classification = String(getArg(args, "--classification") || "MEDIUM").toUpperCase();
@@ -435,7 +441,8 @@ function start(project, args) {
     high_risk: highRisk,
     pr_bound: prBound,
     // A review-only task promises no code change, and is reported that way.
-    proof: hasArg(args, "--review-only") ? { required: false, reason: "review-only" } : { required: true, baseline: captureBaseline(project) },
+    // Its snapshot only shows whether that promise was kept, so a project too large to measure can still be reviewed.
+    proof: hasArg(args, "--review-only") ? { required: false, reason: "review-only", baseline: reviewSnapshot(project) } : { required: true, baseline: captureBaseline(project) },
     status: "QUEUED",
     progress: 0,
     current_agent: null,
@@ -465,17 +472,6 @@ function start(project, args) {
   writeJob(project, job);
   return job;
 }
-function recordImplementationAuthor(job, agent) {
-  if (!agent) return;
-  // A later fix must not erase earlier implementers, including legacy jobs
-  // that predate the authors array.
-  const authors = Array.isArray(job.implementation.authors) ? job.implementation.authors : [];
-  job.implementation.authors = [...new Set([...authors, job.implementation.last_author, agent].filter(Boolean))];
-  job.implementation.last_author = agent;
-}
-function assertMayImplement(job) {
-  if (job.proof?.reason === "review-only") throw new Error("This is a review-only task and must stay read-only. Start a new task to change code.");
-}
 function update(project, args) {
   const taskId = safeTaskId(getArg(args, "--task-id"));
   const { job } = loadJob(project, taskId);
@@ -484,6 +480,7 @@ function update(project, args) {
     throw new Error("DONE jobs are immutable. Use --reopen with an explicit non-DONE --status before changing validation, review, implementation, or plan state.");
   }
 
+  const phase = job.status;
   const requestedStatus = getArg(args, "--status");
   // A local task can become PR-bound later, but cannot downgrade a PR-bound
   // task to bypass its scope/review completion gate.
@@ -547,19 +544,19 @@ function update(project, args) {
 
   const agent = getArg(args, "--agent");
   if (agent) {
-    trackOwner(job, project, agent);
+    if (job.proof?.required) assertAgentName(agent);
+    changeHolder(job, project, agent, phase);
     job.current_agent = agent;
   }
-  // The agent and the phase may be recorded in separate updates, so check whoever
-  // is implementing now. Jobs without a snapshot keep their earlier rule.
-  const implementer = agent || (job.proof?.required ? job.current_agent : null);
-  if (implementer && ["IMPLEMENTING", "FIXING"].includes(job.status)) {
-    assertHandoff(job, implementer);
-    recordImplementationAuthor(job, implementer);
-  }
+  // The agent and the phase may be recorded in separate updates, so either one is
+  // checked against the other. An update that names neither is not a takeover.
+  // Jobs without a snapshot keep their earlier rule.
+  const implementer = agent || (job.proof?.required && requestedStatus ? job.current_agent : null);
+  if (implementer && ["IMPLEMENTING", "FIXING"].includes(job.status)) enterImplementation(job, project, implementer, transferReasons);
   const next = getArg(args, "--next");
   if (next) job.next_action = next;
 
+  if (["--implementation-total", "--implementation-completed", "--files-changed", "--tests-added"].some(name => numberArg(args, name) > 0) || getArg(args, "--active")) assertMayImplement(job);
   const implTotal = numberArg(args, "--implementation-total");
   const implCompleted = numberArg(args, "--implementation-completed");
   if (implTotal !== null) job.implementation.total = Math.max(0, Math.floor(implTotal));
@@ -661,10 +658,7 @@ function cycle(project, args) {
     job.status = "IMPLEMENTING";
     job.current_phase = "IMPLEMENTING";
   }
-  if (kind === "implementation") {
-    assertHandoff(job, job.current_agent);
-    recordImplementationAuthor(job, job.current_agent);
-  }
+  if (kind === "implementation") enterImplementation(job, project, job.current_agent, transferReasons);
 
   const m = job.metrics;
   for (const [field, value] of Object.entries(reported)) m[field] += value;
@@ -709,9 +703,16 @@ function cycle(project, args) {
       job.anti_slop.forced_next_phase = "REVIEWING";
       job.next_action = "Stop meta-work. Inspect the code under review and report concrete findings now.";
     } else if (planReady(job)) {
-      job.status = "IMPLEMENTING";
-      job.current_phase = "IMPLEMENTING";
-      job.next_action = "Stop meta-work. Make the next evidence-supported repository change now, then run its local check.";
+      try {
+        enterImplementation(job, project, job.current_agent, transferReasons);
+        job.status = "IMPLEMENTING";
+        job.current_phase = "IMPLEMENTING";
+        job.next_action = "Stop meta-work. Make the next evidence-supported repository change now, then run its local check.";
+      } catch (error) {
+        // This agent may not build yet, so say what has to happen first.
+        job.anti_slop.forced_next_phase = "HANDOFF_THEN_IMPLEMENTING";
+        job.next_action = "Stop meta-work. " + error.message;
+      }
     } else {
       job.status = "PLANNING";
       job.current_phase = "PLANNING";

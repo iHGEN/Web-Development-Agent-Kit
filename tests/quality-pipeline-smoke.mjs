@@ -37,7 +37,7 @@ const readJob = (id) => JSON.parse(fs.readFileSync(path.join(project, ".agent-co
 
 // Stand-in for the separate validator session used by formal local work.
 const validator = path.join(project, "..", path.basename(project) + "-validator.mjs");
-fs.writeFileSync(validator, 'console.log(JSON.stringify({ is_error: false, result: JSON.stringify({ requirements: [{ id: "REQ-101", status: "PASS", reason: "present", evidence: [{ file: "Dockerfile", quote: "FROM node:22" }] }], unfinished: [], summary: "checked" }) }));\n');
+fs.writeFileSync(validator, 'console.log(JSON.stringify({ is_error: false, result: JSON.stringify({ requirements: ["REQ-101", "REQUEST"].map(id => ({ id, status: "PASS", reason: "present", evidence: [{ file: "Dockerfile", quote: "FROM node:22" }] })), unfinished: [], summary: "checked" }) }));\n');
 process.env.WEB_KIT_VALIDATOR_CLAUDE_BIN = validator;
 
 // SMALL stays fast and needs no formal spec.
