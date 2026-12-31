@@ -155,13 +155,31 @@ function findCodexSessionFile(threadId) {
   return newest?.file || null;
 }
 
+// A context-window percentage or last request size cannot establish consumption.
+// Only consecutive, complete cumulative counters from the same session can.
+function tokenTotals(input, output) {
+  return Number.isSafeInteger(input) && input >= 0 && Number.isSafeInteger(output) && output >= 0
+    ? { input, output } : null;
+}
+
 function codexContext(threadId) {
   const file = findCodexSessionFile(threadId);
   if (!file) return null;
   const lines = tailText(file).split(/\r?\n/).filter(Boolean).reverse();
+  // Session lookup may fall back to a different thread for legacy context
+  // reporting. Never attribute another thread's tokens to this job.
+  const exact = typeof threadId === "string" && threadId && path.basename(file).endsWith("-" + threadId + ".jsonl");
+  let totals;
   for (const line of lines) {
     const event = readJsonText(line, null);
     if (!event) continue;
+    if (exact && totals === undefined && event.type === "event_msg") {
+      const payload = event.payload;
+      if (payload?.type === "token_count") {
+        const total = payload.info?.total_token_usage ?? payload.total_token_usage;
+        totals = tokenTotals(total?.input_tokens, total?.output_tokens);
+      } else if (payload?.type === "task_started") totals = null;
+    }
     let found = null;
     walkObject(event, (obj) => {
       if (found) return;
@@ -183,9 +201,9 @@ function codexContext(threadId) {
         };
       }
     });
-    if (found) return found;
+    if (found) return { ...found, totals };
   }
-  return null;
+  return totals ? { totals } : null;
 }
 
 function writeTelemetryAndMaybeRequest(provider, sessionId, percent, source, extra = {}, boundarySource = null) {
@@ -405,15 +423,17 @@ function planGateReady(job) {
     && Number(job.plan?.validator?.plan_version) === Number(job.plan?.version || 0);
 }
 
-function invokeWorkProgress(paths, job, kind, evidence) {
+function invokeWorkProgress(paths, job, kind, evidence, usage) {
   if (!fs.existsSync(paths.workProgress) || !job?.task_id) return false;
   const result = spawnSync(process.execPath, [
     paths.workProgress,
     "cycle",
     "--task-id", String(job.task_id),
-    "--kind", kind,
+    "--expected-instance", job.instance_id ?? "legacy",
+    ...(kind ? ["--kind", kind] : ["--usage-only"]),
     "--project", paths.project,
     ...(evidence ? ["--evidence", evidence] : []),
+    ...(usage ? ["--input-tokens", String(usage.input), "--output-tokens", String(usage.output)] : []),
   ], {
     cwd: paths.project,
     encoding: "utf8",
@@ -423,13 +443,94 @@ function invokeWorkProgress(paths, job, kind, evidence) {
   return !result.error && result.status === 0;
 }
 
-function recordProviderTurn(provider, sessionId, turnKey) {
+// The job lock protects individual writes, but two provider processes can
+// otherwise compute and bill overlapping intervals from the same turn state.
+// Serialize only the supervisor's bookkeeping, never the user's hook.
+function withTurnLock(action) {
   const paths = statePaths();
-  if (!turnKey || !fs.existsSync(paths.workProgress)) return;
-  const observation = readJson(paths.turnState, {});
-  if (observation.last_turn_key === turnKey) return;
+  if (!fs.existsSync(paths.workProgress)) return action();
+  const lock = paths.turnState + ".lock";
+  const owner = { host: os.hostname(), pid: process.pid, id: crypto.randomUUID() };
+  const candidate = lock + "." + owner.id;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 10000;
+  fs.mkdirSync(candidate, { recursive: true });
+  try {
+    fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify(owner), { flag: "wx" });
+    for (;;) {
+      try { fs.renameSync(candidate, lock); break; }
+      catch (error) {
+        if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(error.code) || Date.now() >= deadline) throw error;
+        const held = readJson(path.join(lock, "owner.json"));
+        if (held?.host === owner.host && Number.isSafeInteger(held.pid) && held.pid > 0
+          && typeof held.id === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(held.id)) {
+          try { process.kill(held.pid, 0); }
+          catch (failure) {
+            // All contenders for one dead owner must target the same
+            // nonempty tombstone. A later crash gets its own directory.
+            if (failure.code === "ESRCH") {
+              const current = readJson(path.join(lock, "owner.json"));
+              if (current?.id !== held.id || current.pid !== held.pid || current.host !== held.host) continue;
+              try { fs.renameSync(lock, lock + ".dead." + held.id); continue; } catch {}
+            }
+          }
+        }
+        Atomics.wait(wait, 0, 0, 20);
+      }
+    }
+    try { return action(); }
+    finally { fs.renameSync(lock, candidate); }
+  } finally { fs.rmSync(candidate, { recursive: true, force: true }); }
+}
 
+function captureProviderTurn(provider, sessionId, turnKey) {
+  const paths = statePaths();
+  if (!turnKey || !fs.existsSync(paths.workProgress)) return null;
+  const { pending_notify, ...observation } = readJson(paths.turnState) ?? {};
   const active = activeJobForObservation(paths, observation);
+  const launch = process.env.WEB_KIT_LAUNCH_ID || null;
+  const sameSession = sample => sessionId && sample?.session_id === sessionId
+    && sample.provider === provider && sample.launch_id === launch;
+  // An overtaken notification can supply the first reliable baseline after
+  // a session change or gap. Keep a continuous same-job interval intact so
+  // the later cumulative sample covers both turns, less any manual usage.
+  const pending = pending_notify?.sample;
+  if (sameSession(pending) && active && pending.task_id === active.job.task_id
+    && (pending.job_instance_id !== (active.job.instance_id ?? null)
+      || !sameSession(observation) || observation.task_id !== pending.task_id
+      || !observation.token_baseline || observation.token_baseline.gap
+      || !pending.token_baseline || pending.token_baseline.gap)) {
+    Object.assign(observation, pending);
+  }
+  if (sameSession(observation) && observation.last_turn_key === turnKey) return null;
+  const previous = sameSession(observation) && active && observation.task_id === active.job.task_id ? observation.token_baseline : null;
+  return { provider, sessionId, turnKey, paths, observation, active, launch, previous };
+}
+
+function tokenBaseline(previous, totals) {
+  // A gap or a delayed callback cannot lower the high water mark.
+  if (totals && (!previous || (totals.input >= previous.input && totals.output >= previous.output))) return totals;
+  return previous ? { ...previous, gap: true } : null;
+}
+
+function reserveCodexSample(turn, totals) {
+  const { sessionId, turnKey, paths, observation, active, launch, previous } = turn;
+  const id = crypto.randomUUID();
+  const sample = {
+    provider: "codex", session_id: sessionId, launch_id: launch, last_turn_key: turnKey,
+    task_id: active?.job.task_id ?? null, job_instance_id: active?.job.instance_id ?? null,
+    job_tokens: tokenTotals(active?.job.metrics?.reported_input_tokens, active?.job.metrics?.reported_output_tokens),
+    job_ai_cycles: Number(active?.job.metrics?.ai_cycles || 0),
+    token_baseline: tokenBaseline(previous, totals),
+  };
+  const pending = { id, sample };
+  atomicWrite(paths.turnState, { ...observation, pending_notify: pending });
+  return pending;
+}
+
+function recordProviderTurn(turn, totals = null) {
+  if (!turn) return;
+  const { provider, sessionId, turnKey, paths, observation, active, launch, previous } = turn;
   const fingerprint = repositoryFingerprint(paths.project);
   const currentPathFingerprints = repositoryPathFingerprints(paths.project);
   const previousFingerprint = observation.repository_fingerprint || null;
@@ -437,10 +538,24 @@ function recordProviderTurn(provider, sessionId, turnKey) {
   const job = active?.job || null;
   const jobId = job?.task_id || null;
   const currentCycles = Number(job?.metrics?.ai_cycles || 0);
-  const sameJob = Boolean(jobId && observation.task_id === jobId);
+  const sameTask = Boolean(jobId && observation.task_id === jobId);
+  const instance = job?.instance_id ?? null;
+  const sameJob = sameTask && (observation.job_instance_id ?? null) === instance;
   const providerAlreadyRecordedCycle = sameJob
     && Number.isFinite(Number(observation.job_ai_cycles))
     && currentCycles > Number(observation.job_ai_cycles);
+  const baseline = tokenBaseline(previous, totals);
+  // A manual cycle can include either, both or neither token counter. Only
+  // credit the part of this provider interval that has not yet been reported.
+  const prior = sameJob ? observation.job_tokens : { input: 0, output: 0 };
+  const manualInput = prior ? Math.max(0, (job?.metrics?.reported_input_tokens ?? 0) - prior.input) : 0;
+  const manualOutput = prior ? Math.max(0, (job?.metrics?.reported_output_tokens ?? 0) - prior.output) : 0;
+  const usage = baseline && !baseline.gap && previous && !previous.gap && (prior || !providerAlreadyRecordedCycle)
+    ? tokenTotals(
+      Math.max(0, totals.input - previous.input - manualInput),
+      Math.max(0, totals.output - previous.output - manualOutput)
+    ) : null;
+  const record = (kind, evidence = "") => invokeWorkProgress(paths, job, kind, evidence, usage);
   const repositoryChanged = Boolean(previousFingerprint && fingerprint && previousFingerprint !== fingerprint);
   const changedPaths = changedPathsSince(previousPathFingerprints, currentPathFingerprints, repositoryChanged);
   const planningArtifactsOnly = repositoryChanged && changedPaths.length > 0 && changedPaths.every(isPlanningArtifact);
@@ -470,12 +585,12 @@ function recordProviderTurn(provider, sessionId, turnKey) {
           detected_at: new Date().toISOString(),
         };
       } else {
-        recorded = invokeWorkProgress(paths, job, "implementation", `automatic ${provider} safe-turn evidence: previously blocked repository delta now allowed by governance`);
+        recorded = record("implementation", `automatic ${provider} safe-turn evidence: previously blocked repository delta now allowed by governance`);
       }
     } else if (repositoryChanged && !planGateReady(job)) {
       if (status === "PLANNING" && planningArtifactsOnly) {
         attempted = true;
-        recorded = invokeWorkProgress(paths, job, "planning", "");
+        recorded = record("planning");
       } else {
         attempted = true;
         governanceViolation = {
@@ -491,16 +606,16 @@ function recordProviderTurn(provider, sessionId, turnKey) {
     } else if (repositoryChanged) {
       attempted = true;
       if (status === "PLANNING" && planningArtifactsOnly) {
-        recorded = invokeWorkProgress(paths, job, "planning", "");
+        recorded = record("planning");
       } else {
-        recorded = invokeWorkProgress(paths, job, "implementation", `automatic ${provider} safe-turn evidence: repository diff/status changed`);
+        recorded = record("implementation", `automatic ${provider} safe-turn evidence: repository diff/status changed`);
       }
     } else if (status === "PLANNING") {
       attempted = true;
-      recorded = invokeWorkProgress(paths, job, "planning", "");
+      recorded = record("planning");
     } else if (status === "IMPLEMENTING") {
       attempted = true;
-      recorded = invokeWorkProgress(paths, job, "prose", "");
+      recorded = record("prose");
     }
   }
 
@@ -516,7 +631,13 @@ function recordProviderTurn(provider, sessionId, turnKey) {
     };
   }
 
+  // A turn can consume tokens without providing evidence of any new work.
+  // A successful cycle already stored its usage in the same job write.
+  const accounted = recorded || !usage || !(usage.input || usage.output) || record(null);
   const refreshed = active?.file ? readJson(active.file, job) : job;
+  // A rejected write for a replaced task belongs to the old instance.
+  // Consume its session interval so the next callback cannot bill it again.
+  const replaced = (refreshed?.instance_id ?? null) !== instance;
   const shouldPreserveFingerprint = Boolean(repositoryChanged && attempted && !recorded);
   atomicWrite(paths.turnState, {
     schema_version: 3,
@@ -524,7 +645,11 @@ function recordProviderTurn(provider, sessionId, turnKey) {
     provider,
     session_id: sessionId || null,
     last_turn_key: turnKey,
+    launch_id: launch,
+    token_baseline: accounted || replaced ? baseline : previous,
+    job_tokens: accounted ? tokenTotals(refreshed?.metrics?.reported_input_tokens, refreshed?.metrics?.reported_output_tokens) : prior,
     task_id: refreshed?.task_id || jobId,
+    job_instance_id: instance,
     job_ai_cycles: Number(refreshed?.metrics?.ai_cycles || currentCycles),
     repository_fingerprint: shouldPreserveFingerprint ? previousFingerprint : fingerprint,
     repository_path_fingerprints: shouldPreserveFingerprint ? previousPathFingerprints : currentPathFingerprints,
@@ -579,12 +704,45 @@ function codexNotify() {
   // review completion boundary still requires the authentic native event.
   if (complete && currentLaunch("codex")) stageNativeReviewOutput("codex", threadId, event["last-assistant-message"]);
   const observation = complete ? captureReviewBoundary("codex", threadId, "codex-agent-turn-complete") : null;
-  const context = codexContext(threadId);
   const inputMessages = Array.isArray(event["input-messages"]) ? event["input-messages"].slice(-8) : [];
   const lastAssistant = typeof event["last-assistant-message"] === "string" ? event["last-assistant-message"].slice(-12000) : "";
-  // Let the user's original notification finish before publishing a transition.
-  runOriginalCodexNotify(raw);
+  const turn = event["turn-id"] || event.turn_id || [inputMessages, lastAssistant];
+  const turnKey = hash(JSON.stringify([threadId, turn]));
+  const hook = Boolean(process.env.WEB_KIT_ORIGINAL_CODEX_NOTIFY_B64);
+  let progress, context, pending;
+  const capture = () => {
+    if (currentLaunch("codex") && !observation && !hasTaskReviewActivity()) {
+      progress = captureProviderTurn("codex", threadId, turnKey);
+    }
+    context = codexContext(threadId);
+    if (progress && hook) {
+      pending = reserveCodexSample(progress, complete ? context?.totals : null);
+    }
+  };
+  const publish = () => publishCodexTurn({ threadId, complete, observation, inputMessages, lastAssistant, context, pending, progress });
+  if (!hook) return withTurnLock(() => { capture(); publish(); });
+  try { withTurnLock(capture); }
+  finally {
+    // User notifications must still run if the progress store is unavailable.
+    runOriginalCodexNotify(raw);
+  }
+  withTurnLock(publish);
+}
+
+function publishCodexTurn({ threadId, complete, observation, inputMessages, lastAssistant, context, pending, progress }) {
   if (!currentLaunch("codex")) return;
+  if (pending) {
+    // A later callback owns its own sample and telemetry. Never roll them back.
+    const { paths } = progress;
+    if (readJson(paths.turnState)?.pending_notify?.id !== pending.id) return;
+    // Re-read manual cycles performed by the hook, but never retarget a turn.
+    const live = activeJobById(paths, pending.sample.task_id);
+    if (live && (live.job.instance_id ?? null) === pending.sample.job_instance_id) progress.active = live;
+    else {
+      atomicWrite(paths.turnState, { ...progress.observation, ...pending.sample });
+      progress = null;
+    }
+  }
   if (context) {
     writeTelemetryAndMaybeRequest("codex", threadId, context.percent, context.source, {
       context_window: context.context_window ?? null,
@@ -594,7 +752,9 @@ function codexNotify() {
     }, complete ? "codex-notify" : null);
   }
   if (complete && publishReviewBoundary("codex", threadId, "codex-agent-turn-complete", process.env, observation)) return;
-  if (!hasTaskReviewActivity()) recordProviderTurn("codex", threadId, hash(JSON.stringify([threadId, inputMessages, lastAssistant])));
+  if (progress && !hasTaskReviewActivity()) {
+    recordProviderTurn(progress, complete ? context?.totals : null);
+  }
 }
 
 function claudeStatusline() {
@@ -606,19 +766,32 @@ function claudeStatusline() {
   const totalInput = numeric(data?.context_window, "total_input_tokens");
   const totalOutput = numeric(data?.context_window, "total_output_tokens");
   const model = data?.model?.id || data?.model?.display_name || null;
-  const current = currentLaunch("claude");
-  if (current && pct !== null) {
-    writeTelemetryAndMaybeRequest("claude", sessionId, pct, "claude-statusline", {
-      context_window: contextWindow,
-      total_input_tokens: totalInput,
-      total_output_tokens: totalOutput,
-      model,
+  const totals = tokenTotals(data.context_window?.total_input_tokens, data.context_window?.total_output_tokens);
+  const key = hash(JSON.stringify([sessionId, totals, pct, model]));
+  try {
+    withTurnLock(() => {
+      if (!currentLaunch("claude")) return;
+      const turn = hasTaskReviewActivity() ? null : captureProviderTurn("claude", sessionId, key);
+      // A newer cumulative reading can acquire the lock first. Ignore the
+      // older callback without opening a gap or replacing newer telemetry.
+      const prior = turn?.previous;
+      if (prior && totals && totals.input <= prior.input && totals.output <= prior.output
+        && (totals.input < prior.input || totals.output < prior.output)) return;
+      if (pct !== null) {
+        writeTelemetryAndMaybeRequest("claude", sessionId, pct, "claude-statusline", {
+          context_window: contextWindow,
+          total_input_tokens: totalInput,
+          total_output_tokens: totalOutput,
+          model,
+        });
+      }
+      recordProviderTurn(turn, totals);
     });
-  }
-  if (current && !hasTaskReviewActivity()) recordProviderTurn("claude", sessionId, hash(JSON.stringify([sessionId, totalInput, totalOutput, pct, model])));
-  if (!runOriginalClaudeStatusline(raw)) {
-    const shown = pct === null ? "--" : Math.round(pct);
-    process.stdout.write(`[WK ctx ${shown}%]\n`);
+  } finally {
+    if (!runOriginalClaudeStatusline(raw)) {
+      const shown = pct === null ? "--" : Math.round(pct);
+      process.stdout.write(`[WK ctx ${shown}%]\n`);
+    }
   }
 }
 

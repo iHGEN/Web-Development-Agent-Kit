@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 // Evidence-backed specification, executed checks, and efficiency reports for Web Kit.
 // Quality data augments existing job state; it does not replace the canonical workflow.
+import { rememberFull } from "./feature-state.mjs";
+import { updateLedger } from "./finding-ledger.mjs";
+import { startFocus, finishFocus } from "./finding-focus.mjs";
+import { refreshChunkGraph } from "./chunk-guidance.mjs";
+import { assertChunksComplete, verifiedSequence, isStopped } from "./chunk-state.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -12,7 +17,7 @@ import { assertSpecKitArtifactsCurrent } from "./speckit-artifacts.mjs";
 
 // Runtime and deployment inputs, not just conventional JS/TS suffixes.
 const SOURCE_EXTENSIONS = new Set([
-  ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".json", ".jsonc", ".css", ".scss",
+  ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", ".json", ".jsonc", ".css", ".scss",
   ".html", ".mdx", ".astro", ".vue", ".svelte", ".php", ".py", ".go", ".rs",
   ".java", ".kt", ".swift", ".cs", ".sql", ".yml", ".yaml", ".toml", ".sh",
   ".graphql", ".gql", ".proto", ".svg", ".xml", ".ejs", ".hbs", ".pug",
@@ -222,7 +227,7 @@ function lastChecks(quality) {
   return [...map.values()];
 }
 
-function scopeState(project, taskId, prBound = false) {
+export function scopeState(project, taskId, prBound = false) {
   const manifest = path.join(project, ".agent-core", "state", "scope", taskId + ".json");
   if (!prBound && !fs.existsSync(manifest)) return { status: "NOT_REQUIRED" };
   if (!fs.existsSync(manifest)) return { status: "BLOCKED", reason: "PR-bound task has no pre-change scope snapshot." };
@@ -238,7 +243,7 @@ function scopeState(project, taskId, prBound = false) {
   if (!["PASS", "FAIL", "BLOCKED"].includes(result.verdict) || (child.status === 0) !== (result.verdict === "PASS")) {
     return { status: "BLOCKED", reason: "Inconsistent scope guard result." };
   }
-  return { status: result.verdict, reason: result.errors?.join(" ") || result.error || null, change_digest: result.change_digest || null };
+  return { status: result.verdict, files: result.intended_changes, reason: result.errors?.join(" ") || result.error || null, change_digest: result.change_digest || null };
 }
 
 function checkDefinitionDigest(definition) { return hash(JSON.stringify(definition)); }
@@ -254,7 +259,17 @@ export function evaluateQuality(job, project) {
   const contract = quality.requirements.length > 0;
   const prBound = job.pr_bound === true;
   let reviewArtifactCurrent = prBound ? false : null;
-  const scope = scopeState(project, job.task_id, prBound);
+  const review = quality.code_review;
+  // A review snapshot already runs the guard and fingerprints the source. Use
+  // its evidence for this evaluation only. On a failed capture retain both the
+  // original error and the ordinary, independently observable scope verdict.
+  let snapshot, snapshotError;
+  if (prBound && review.report_path && review.artifact_digest && review.provenance?.kind === "provider-process") {
+    try { snapshot = captureReviewSnapshot(project, job, sourceDigest); }
+    catch (error) { snapshotError = error; }
+  }
+  const scope = snapshot ? { status: "PASS", change_digest: snapshot.change_digest }
+    : scopeState(project, job.task_id, prBound);
   if (job.status !== "DONE") {
     try { assertSpecKitArtifactsCurrent(project, job); }
     catch (error) { acceptanceReasons.push(error.message); }
@@ -266,14 +281,14 @@ export function evaluateQuality(job, project) {
       acceptanceReasons.push(req.id + " lacks passing verification evidence.");
     }
   }
-  if (!formal && !contract && scope.status === "NOT_REQUIRED") return {
+  if (!job.chunks && !formal && !contract && scope.status === "NOT_REQUIRED") return {
     ok: true, reasons: [], requirements_ok: null, requirements_reasons: [],
     required: false, verified: 0, total: 0, scope_status: "NOT_REQUIRED", change_digest: null,
     review_artifact_current: null,
   };
   let digest;
-  if (formal || contract || prBound) {
-    try { digest = sourceDigest(project); }
+  if (formal || contract || prBound || job.chunks) {
+    try { digest = snapshot?.source_digest ?? sourceDigest(project); }
     catch (error) { acceptanceReasons.push("Unable to fingerprint current source: " + error.message); }
   }
   for (const req of quality.requirements) {
@@ -288,6 +303,8 @@ export function evaluateQuality(job, project) {
   }
   // Requirements fidelity and the engineering quality gate must be independently observable.
   const reasons = [...acceptanceReasons];
+  try { assertChunksComplete(project, job, digest); }
+  catch (error) { reasons.push(error.message); }
   if (scope.status !== "PASS" && scope.status !== "NOT_REQUIRED") {
     reasons.push("Scope guard " + scope.status + ": " + (scope.reason || "inspect the current scoped diff."));
   }
@@ -312,8 +329,8 @@ export function evaluateQuality(job, project) {
       reasons.push("One or more recorded checks failed or became stale.");
     }
   }
+  const beforeReview = [...reasons];
   if (formal || prBound) {
-    const review = quality.code_review;
     if (review.status !== "PASS" || !review.source || !review.evidence?.length || review.source_digest !== digest) {
       reasons.push("Independent code review must pass on current source.");
     } else if (prBound && (scope.status !== "PASS" || !scope.change_digest || review.change_digest !== scope.change_digest)) {
@@ -325,7 +342,7 @@ export function evaluateQuality(job, project) {
         reasons.push("PR readiness requires the actual fresh reviewer report; a role name or claimed PASS is insufficient.");
       } else {
         try {
-          const snapshot = captureReviewSnapshot(project, job, sourceDigest);
+          if (snapshotError) throw snapshotError;
           const result = validateReviewArtifact(project, review.report_path, job, snapshot, review.artifact_digest);
           // Freshness is the validated artifact/snapshot relationship, independent
           // of unrelated acceptance or check failures in the overall quality gate.
@@ -338,7 +355,7 @@ export function evaluateQuality(job, project) {
   }
   return {
     ok: reasons.length === 0,
-    reasons,
+    before_review: beforeReview, reasons,
     requirements_ok: acceptanceReasons.length === 0,
     requirements_reasons: acceptanceReasons,
     required: formal || contract || prBound,
@@ -421,6 +438,7 @@ function report(job, project) {
       required_checks: quality.required_checks.map(c => c.id),
     },
     execution_efficiency: {
+      wall_elapsed_ms: Math.max(0, Date.parse(completion?.completed_at || now()) - Date.parse(job.created_at)),
       policy_checks: observations,
       policy_conformance_percent: assessed.length ? Math.round(100 * assessed.filter((x) => x.pass).length / assessed.length) : null,
       meta_work_percent: metaWorkPercent,
@@ -570,6 +588,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     else quality.required_checks.push(definition);
     quality.code_review = { ...quality.code_review, status: "PENDING" };
   } else if (command === "check-run") {
+    if (isStopped(job.status)) throw new Error("Resume the " + job.status + " task before executing checks.");
     const executableStatuses = ["IMPLEMENTING", "TESTING", "REVIEWING", "FIXING", "VALIDATING"];
     if (quality.required && !executableStatuses.includes(job.status)) {
       throw new Error("Approve the formal specification and plan before executing checks.");
@@ -585,6 +604,12 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     const script = definition?.id || npmScript;
     const definitionDigest = definition ? checkDefinitionDigest(definition) : null;
     // Capture source both before and after the script: a passing exit against moving code is not fresh evidence.
+    const sequence = job.chunks && job.integration.check === script ? verifiedSequence(project, job) : null;
+    const finding = arg(args, "--finding");
+    const focus = finding ? startFocus(project, job, {
+      id: finding, dependencies: allArgs(args, "--depends-on"),
+      evidence: requireEvidence(args).join("\n"), strategy: arg(args, "--strategy") || "",
+    }) : null;
     const fingerprintBefore = sourceDigest(project);
     const scopeBefore = job.pr_bound ? scopeState(project, job.task_id, true) : null;
     if (job.pr_bound && scopeBefore.status !== "PASS") throw new Error("Run the scope guard successfully before recording PR check evidence.");
@@ -604,6 +629,11 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       // failure does. Record why nothing ran; never leave old success current.
       child = { status: null, error, stdout: "", stderr: "" };
     }
+    // For direct fixes use the current scope's source paths. Chunk verification
+    // owns its own refresh. Check freshness after any external graph process.
+    const files = scopeBefore?.files ?? job.target_files;
+    const graph = !job.chunks && !child.error && child.status === 0 && files?.length
+      ? refreshChunkGraph(project, { taskId: job.task_id, files }) : null;
     const fingerprint = sourceDigest(project);
     const scopeAfter = job.pr_bound ? scopeState(project, job.task_id, true) : null;
     const status = fingerprintBefore !== fingerprint || (job.pr_bound && (scopeAfter.status !== "PASS" || scopeAfter.change_digest !== scopeBefore.change_digest)) ? "STALE"
@@ -618,16 +648,25 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     // Do not write the job object loaded before running a potentially long subprocess.
     // A different process may have updated its state while npm ran. Re-read, merge only
     // this check, and let writeJob's revisioned lock reject any intervening write.
-    let written = false;
+    let written = false, focused;
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const latest = getJob(project, args, loadJob);
       assertMutable(latest);
+      if (isStopped(latest.status)) throw new Error("Task became " + latest.status + " during the check. Discarding the result.");
       if (latest.quality.required && !executableStatuses.includes(latest.status)) {
         throw new Error("Task changed phase while npm ran; refusing to attach a stale check.");
       }
       const latestQuality = ensureQuality(latest);
       const currentDefinition = latestQuality.required_checks.find(c => c.id === script);
       if ((currentDefinition ? checkDefinitionDigest(currentDefinition) : null) !== definitionDigest) throw new Error("Required check definition changed during execution; rerun the current check.");
+      if (focus) focused = finishFocus(project, latest, focus, record);
+      if (latest.chunks && latest.integration.check === script) {
+        latest.integration = { check: script };
+        if (sequence && verifiedSequence(project, latest) === sequence) {
+          latest.integration = { check: script, status: record.status, source_digest: fingerprint, definition_digest: definitionDigest, at: record.at };
+          latest.next_action = record.status === "PASS" ? "Validate acceptance and complete required reviews." : "Resolve the integration failure.";
+        }
+      }
       latestQuality.checks.push(record);
       latestQuality.checks = latestQuality.checks.slice(-50);
       latest.evidence.items.push({ kind: "executed-check", value: script + ": " + status, at: now() });
@@ -641,7 +680,10 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       }
     }
     if (!written) throw new Error("Could not reconcile concurrent check results.");
-    return { task_id: job.task_id, script, status, exit_code: child.status ?? null, elapsed_ms: record.elapsed_ms, error: record.error, output_tail: String(child.stdout || child.stderr || "").slice(-2000) };
+    const summary = { task_id: job.task_id, script, status: record.status, exit_code: child.status ?? null, elapsed_ms: record.elapsed_ms, error: record.error, ...focused };
+    if (graph && !["unavailable", "skipped", "disabled"].includes(graph.status)) summary.graph = graph;
+    if (!has(args, "--compact") || record.status !== "PASS") summary.output_tail = String(child.stdout || child.stderr || "").slice(-2000);
+    return summary;
   } else if (command === "requirement-verify") {
     const id = String(arg(args, "--id") || "");
     const req = quality.requirements.find((r) => r.id === id);
@@ -683,6 +725,14 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       }
       for (const finding of result.envelope.report.findings) known.set(finding.id, finding);
       quality.known_findings = [...known.values()];
+      if (quality.finding_ledger || result.envelope.report.findings.length) {
+        quality.finding_ledger = {
+          ...updateLedger(quality.finding_ledger, {
+            ...result.envelope.report, blocked: result.verdict === "VERIFICATION BLOCKED",
+          }, result.envelope.run_id, { report_path: reportPath, artifact_digest: result.digest }),
+          base: snapshot.base,
+        };
+      }
       quality.code_review = {
         status: result.verdict === "READY TO OPEN PR" ? "PASS" : result.verdict === "NOT READY" ? "FAIL" : "BLOCKED",
         source: result.envelope.provenance.provider + "-" + result.envelope.run_id,
@@ -692,6 +742,8 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
         at: now(),
       };
       quality.review_attempt = { ...attempt, status: "COMPLETE", completed_at: now() };
+      delete quality.last_feature_review;
+      if (result.verdict === "READY TO OPEN PR") rememberFull(job, snapshot, result.envelope.report, result.envelope.run_id);
     } else {
       const result = String(arg(args, "--result") || "").toUpperCase();
       if (!["PASS", "FAIL", "BLOCKED"].includes(result)) throw new Error("--result must be PASS, FAIL, or BLOCKED.");
@@ -725,5 +777,10 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     throw new Error("Unknown quality command: " + command);
   }
   writeJob(project, job);
+  // Intermediate acknowledgements are never a readiness verdict. A provider
+  // report, an explicit report/audit, and completion still run the full gate.
+  if (has(args, "--compact") && (command !== "quality-review" || has(args, "--begin"))) {
+    return { task_id: job.task_id, command, recorded: true };
+  }
   return report(job, project);
 }

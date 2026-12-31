@@ -30,7 +30,8 @@
     "transparent_supervisor_preserves_native_provider_ui": true,
     "outside_web_kit_projects_provider_command_passes_through": true,
     "controller_never_silently_escalates_provider_permissions": true,
-    "refresh_graphify_only_before_downstream_graph_use": true,
+    "refresh_graphify_only_before_downstream_graph_use": false,
+    "check_graphify_after_verified_source_chunk": true,
     "adaptive_efficiency_policy": true,
     "repeat_no_progress_guard_opt_in": true,
     "formal_specification_gate": true,
@@ -98,7 +99,7 @@
       "full-file-only-when-needed",
       "evidence-backed-expansion"
     ],
-    "graphify_runtime_rule": "Before the first Graphify use in a task, run the managed Node Graph Refresh Gate. After a coherent code-changing chunk, refresh once only before a downstream Graphify-based relationship query or validation relies on the new graph. The gate skips refresh for unchanged relevant state. Do not refresh after every file edit.",
+    "graphify_runtime_rule": "Before the first Graphify use in a task, run the managed Node Graph Refresh Gate. After a verified source chunk, use the automatic fingerprint gate when a graph is available. Recheck before downstream relationship queries. The gate skips refresh for unchanged relevant state. Do not refresh after every file edit.",
     "graphify_fallback_rule": "If Graphify refresh/query is unavailable, fails, times out, is stale/incomplete, or conflicts with source, record task-local standard fallback and continue without blocking the task. Do not repeatedly retry the same failed capability in one task unless explicitly requested.",
     "source_authority_rule": "Graphify answers where to look. Targeted search and exact source answer what currently exists. Current repository source, current diff, tests/build checks, and runtime evidence remain authoritative over Graphify and structural indexes.",
     "mental_model": {

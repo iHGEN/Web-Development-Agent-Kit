@@ -122,6 +122,125 @@ assert(job.metrics.implementation_cycles === 3, "Web-Kit state files were miscla
 other = readJson(otherJobFile);
 assert(other.metrics.ai_cycles === 0, "unrelated active job received cycles from the pinned provider session");
 
+// Real rollout format, simulated counters. Do not charge the first cumulative
+// sample, cached input twice, context size or the latest request's input.
+const usageEnv = { ...codexEnv, CODEX_HOME: path.join(project, ".agent-core/state/test-codex-home") };
+const sessionsDir = path.join(usageEnv.CODEX_HOME, "sessions");
+fs.mkdirSync(sessionsDir, { recursive: true });
+function writeUsageSample(fileId, input, output) {
+  const info = { model_context_window: 100000, last_token_usage: { input_tokens: 22222 },
+    total_token_usage: { input_tokens: input, cached_input_tokens: 100, output_tokens: output } };
+  fs.writeFileSync(path.join(sessionsDir, "rollout-" + fileId + ".jsonl"),
+    JSON.stringify({ type: "event_msg", payload: { type: "token_count", info } }) + "\n");
+}
+function usageTurn(turn, input, output, session = "bridge-smoke-thread", fileId = session) {
+  writeUsageSample(fileId, input, output);
+  run(process.execPath, [bridge, "codex-notify", JSON.stringify({
+    type: "agent-turn-complete", "turn-id": turn, "thread-id": session, "last-assistant-message": "fixed"
+  })], { cwd: project, env: usageEnv });
+}
+function expectTokens(file, input, output) {
+  const m = readJson(file).metrics;
+  assert(m.reported_input_tokens === input && m.reported_output_tokens === output,
+    `Expected ${input}/${output} tokens, saw ${m.reported_input_tokens}/${m.reported_output_tokens}`);
+}
+usageTurn("t1", 5000, 100);
+expectTokens(jobFile, 0, 0);
+usageTurn("t2", 5200, 115);
+usageTurn("t2", 5200, 115);
+expectTokens(jobFile, 200, 15);
+run(process.execPath, [progress, "cycle", "--project", project, "--task-id", "TASK-BRIDGE",
+  "--kind", "prose", "--input-tokens", "4", "--output-tokens", "1"], { cwd: project });
+usageTurn("t3", 5204, 116);
+expectTokens(jobFile, 204, 16);
+usageTurn("t4", 250, 20); // delayed sample must not lower the baseline
+usageTurn("t5", 5250, 120);
+usageTurn("t6", 5400, undefined);
+usageTurn("t7", 5500, 150);
+expectTokens(jobFile, 204, 16);
+usageTurn("t8", 5510, 153);
+expectTokens(jobFile, 214, 19);
+usageTurn("t9", 9000, 300, "next-session");
+usageTurn("t10", 9010, 308, "next-session");
+expectTokens(jobFile, 224, 27);
+usageTurn("t11", 10000, 400, "other-session", "unrelated");
+usageTurn("t12", 10100, 500, "other-session", "unrelated");
+expectTokens(jobFile, 224, 27);
+
+// No source edits or inferred cycles while testing. Real counters must still
+// stop the next chunk, even if the provider replays its final callback.
+const testingJobFile = path.join(jobsDir, "TASK-TESTING.json");
+const testing = (command, ...args) => JSON.parse(run(process.execPath, [
+  progress, command, "--task-id", "TASK-TESTING", ...args
+], { cwd: project }).stdout);
+function startTesting(status, ...flags) {
+  testing("start", "--classification", "SMALL", "--local-only", "--token-budget", "100", ...flags);
+  testing("chunk-plan", "--chunks", JSON.stringify([
+    { id: "index", goal: "Test index", files: ["src/index.js"], check: "test" }
+  ]));
+  testing("update", "--status", status);
+}
+startTesting("TESTING");
+usageEnv.WEB_KIT_SUPERVISOR_ID = "bridge-testing-smoke";
+usageTurn("start", 100, 10, "testing-session");
+expectTokens(testingJobFile, 0, 0);
+usageTurn("finish", 300, 30, "testing-session");
+usageTurn("finish", 300, 30, "testing-session");
+expectTokens(testingJobFile, 200, 20);
+assert(readJson(testingJobFile).metrics.ai_cycles === 0, "provider invented a testing cycle");
+assert(testing("chunk-next").action === "STOP", "testing usage did not stop the next chunk");
+testing("update", "--status", "IMPLEMENTING", "--token-budget", "500");
+usageTurn("next", 310, 31, "testing-session");
+expectTokens(testingJobFile, 210, 21);
+assert(readJson(testingJobFile).metrics.ai_cycles === 1, "implementation cycle missing or repeated");
+// The provider's cumulative counters continue when --force starts a new job
+// under the same ID. Only manual usage in that instance offsets its delta.
+startTesting("IMPLEMENTING", "--force");
+usageTurn("replacement", 320, 32, "testing-session");
+expectTokens(testingJobFile, 10, 1);
+usageTurn("replacement", 320, 32, "testing-session");
+expectTokens(testingJobFile, 10, 1);
+usageTurn("replacement-next", 330, 33, "testing-session");
+expectTokens(testingJobFile, 20, 2);
+assert(testing("chunk-next").action === "WORK", "old usage exhausted the new job budget");
+const cycles = readJson(testingJobFile).metrics.ai_cycles;
+testing("cycle", "--kind", "testing", "--input-tokens", "6");
+usageTurn("manual", 340, 35, "testing-session");
+expectTokens(testingJobFile, 30, 4);
+assert(readJson(testingJobFile).metrics.ai_cycles === cycles + 1, "manual cycle counted twice");
+const previousInstance = readJson(testingJobFile).instance_id;
+startTesting("IMPLEMENTING", "--force");
+const stale = spawnSync(process.execPath, [progress, "cycle", "--task-id", "TASK-TESTING",
+  "--expected-instance", previousInstance, "--usage-only", "--input-tokens", "50"],
+  { cwd: project, encoding: "utf8", windowsHide: true });
+assert(stale.status === 1 && /Task was replaced/.test(stale.stderr), "stale provider write was not rejected");
+expectTokens(testingJobFile, 0, 0);
+testing("cycle", "--kind", "testing", "--input-tokens", "6");
+usageTurn("replacement-manual", 350, 36, "testing-session");
+expectTokens(testingJobFile, 10, 1);
+assert(readJson(testingJobFile).metrics.ai_cycles === 1, "manual cycle before the first callback counted twice");
+
+// Replace the task between the bridge's read and its attempted cycle write.
+// A rejected callback still consumes that interval of the provider session.
+const replaceDuringCycle = path.join(usageEnv.CODEX_HOME, "replace.cjs");
+fs.writeFileSync(replaceDuringCycle, `
+  if (process.argv[2] === "cycle" && !process.argv.includes("--usage-only")) {
+    require("node:child_process").execFileSync(process.execPath, [process.argv[1], "start",
+      "--task-id", "TASK-TESTING", "--classification", "SMALL", "--local-only", "--force"]);
+  }
+`);
+const beforeOverlap = readJson(testingJobFile).instance_id;
+const previousOptions = usageEnv.NODE_OPTIONS;
+usageEnv.NODE_OPTIONS = '--require="' + replaceDuringCycle.replaceAll("\\", "/") + '"';
+usageTurn("overlap", 360, 37, "testing-session");
+if (previousOptions === undefined) delete usageEnv.NODE_OPTIONS;
+else usageEnv.NODE_OPTIONS = previousOptions;
+assert(readJson(testingJobFile).instance_id !== beforeOverlap, "replacement did not overlap the cycle");
+expectTokens(testingJobFile, 0, 0);
+testing("update", "--status", "IMPLEMENTING");
+usageTurn("after-overlap", 370, 38, "testing-session");
+expectTokens(testingJobFile, 10, 1);
+
 // Claude status-line bridge follows the same automatic implementation/prose behavior.
 run(process.execPath, [
   progress, "start", "--task-id", "TASK-CLAUDE", "--classification", "SMALL",
@@ -138,9 +257,9 @@ const claudeEnv = {
   WEB_KIT_PROJECT_ROOT: project,
   WEB_KIT_SUPERVISOR_ID: "claude-bridge-progress-smoke",
 };
-function claudeStatus(inputTokens, outputTokens, usedPercentage) {
-  const payload = {
-    session_id: "claude-bridge-session",
+function claudePayload(inputTokens, outputTokens, usedPercentage, session = "claude-bridge-session") {
+  return JSON.stringify({
+    session_id: session,
     model: { id: "claude-smoke" },
     context_window: {
       used_percentage: usedPercentage,
@@ -148,8 +267,11 @@ function claudeStatus(inputTokens, outputTokens, usedPercentage) {
       total_input_tokens: inputTokens,
       total_output_tokens: outputTokens,
     },
-  };
-  run(process.execPath, [bridge, "claude-statusline"], { cwd: project, env: claudeEnv, input: JSON.stringify(payload) });
+  });
+}
+function claudeStatus(inputTokens, outputTokens, usedPercentage) {
+  run(process.execPath, [bridge, "claude-statusline"], { cwd: project, env: claudeEnv,
+    input: claudePayload(inputTokens, outputTokens, usedPercentage) });
 }
 
 claudeStatus(1000, 100, 5);
@@ -167,6 +289,12 @@ claudeStatus(3000, 300, 15);
 claudeStatus(4000, 400, 20);
 claudeJob = readJson(claudeJobFile);
 assert(claudeJob.metrics.prose_only_cycles === 2, "Claude stalled turns did not feed the anti-slop guard");
+expectTokens(claudeJobFile, 3000, 300);
+claudeStatus(null, 500, 24);
+claudeStatus(6000, 600, 25);
+expectTokens(claudeJobFile, 3000, 300);
+claudeStatus(6050, 610, 26);
+expectTokens(claudeJobFile, 3050, 310);
 
 // Recognized planning-artifact churn remains planning and never earns implementation credit.
 run(process.execPath, [
@@ -367,6 +495,7 @@ for (const provider of ["codex", "claude"]) {
   const currentSession = provider + "-guarded-current";
   guardedCallback(provider, currentEnv, 10, currentSession, "Account for the source delta under the current launch.");
   assert(readJson(guardedJob).metrics.implementation_cycles === 1, provider + ": current launch lost legitimate automatic progress");
+  expectTokens(guardedJob, 0, 0);
   const implementationState = snapshot([guardedJob, turnFile]);
 
   const reviewId = "changes-review-" + randomUUID();
@@ -470,6 +599,177 @@ async function delayedBoundary(label, env, sessionId, stageNextTurn) {
     assert(fs.existsSync(release + ".observed"), label + ": original notification timed out before the test released it");
   }
 }
+// The old turn's cumulative sample belongs to the old job, even if the user
+// replaces it or completes another turn while the notification hook waits.
+for (const order of ["release-first", "replace-first", "overtake"]) {
+  const session = randomUUID();
+  startTesting("TESTING", "--force");
+  usageTurn("start", 100, 10, session);
+  writeUsageSample(session, 300, 30);
+  const newer = await delayedBoundary(order, usageEnv, session, () => {
+    if (order === "release-first") return;
+    startTesting("IMPLEMENTING", "--force");
+    expectTokens(testingJobFile, 0, 0);
+    if (order !== "overtake") return;
+    usageTurn("newer", 310, 31, session);
+    expectTokens(testingJobFile, 10, 1);
+    return snapshot([testingJobFile, ...["turns", "telemetry"].map(dir =>
+      path.join(guardedState, dir, usageEnv.WEB_KIT_SUPERVISOR_ID + ".json"))]);
+  });
+  if (order === "release-first") {
+    expectTokens(testingJobFile, 200, 20);
+    startTesting("IMPLEMENTING", "--force");
+  }
+  if (newer) assertUnchanged(newer, "delayed notification overwrote a newer sample");
+  else expectTokens(testingJobFile, 0, 0);
+  assert(testing("chunk-next").action === "WORK", order + ": delayed hook stopped replacement");
+  usageTurn("newer", 310, 31, session);
+  expectTokens(testingJobFile, 10, 1);
+  assert(testing("chunk-next").action === "WORK", order + ": incorrect replacement budget");
+  usageTurn("latest", 320, 32, session);
+  expectTokens(testingJobFile, 20, 2);
+}
+
+// Even an unassigned callback may be overtaken by the very first job.
+const freshRoot = path.join(delayedHookDir, "fresh");
+fs.cpSync(path.dirname(progress), path.join(freshRoot, ".agent-core/bin"), { recursive: true });
+const freshEnv = { ...usageEnv, WEB_KIT_PROJECT_ROOT: freshRoot, WEB_KIT_SUPERVISOR_ID: randomUUID() };
+const freshSession = randomUUID();
+writeUsageSample(freshSession, 100, 10);
+const firstJob = await delayedBoundary("before-first-job", freshEnv, freshSession, () => {
+  run(process.execPath, [progress, "start", "--local-only", "--task-id", "FIRST"], { cwd: freshRoot });
+  writeUsageSample(freshSession, 110, 11);
+  run(process.execPath, [bridge, "codex-notify", completedTurn(freshSession, "First job")], { cwd: freshRoot, env: freshEnv });
+  return snapshot(["turns", "telemetry"].map(dir => path.join(freshRoot, ".agent-core/state/context-rollover",
+    dir, freshEnv.WEB_KIT_SUPERVISOR_ID + ".json")));
+});
+assertUnchanged(firstJob, "an unassigned notification replaced a newer job sample");
+
+// The first reliable sample can still be inside its hook when the next
+// sample arrives. It is the baseline, including after a missing reading.
+for (const afterGap of [false, true]) {
+  const session = randomUUID();
+  startTesting("TESTING", "--force");
+  if (afterGap) {
+    usageTurn("initial", 50, 5, session);
+    usageTurn("missing", 70, undefined, session);
+  }
+  writeUsageSample(session, 100, 10);
+  await delayedBoundary("baseline-" + afterGap, usageEnv, session, () => usageTurn("second", 110, 11, session));
+  expectTokens(testingJobFile, 10, 1);
+  usageTurn("third", 120, 12, session);
+  expectTokens(testingJobFile, 20, 2);
+}
+
+// Interrupt two different owners after acquiring the same installed bridge
+// lock. Both following turns must recover without discarding earlier tombstones.
+const interruptLock = path.join(delayedHookDir, "interrupt-lock.cjs");
+const turnLock = path.join(guardedState, "turns", usageEnv.WEB_KIT_SUPERVISOR_ID + ".json.lock");
+fs.writeFileSync(interruptLock, `
+  const fs = require("node:fs");
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    rename(from, to);
+    if (to === process.env.TURN_LOCK) process.exit(83);
+  };
+`);
+const recoverySession = randomUUID();
+startTesting("TESTING", "--force");
+usageTurn("baseline", 100, 10, recoverySession);
+for (const i of [1, 2]) {
+  const interrupted = spawnSync(process.execPath, ["--require", interruptLock, bridge, "codex-notify",
+    completedTurn(recoverySession, "interrupted-" + i)], { cwd: project, env: { ...usageEnv, TURN_LOCK: turnLock } });
+  const owner = readJson(path.join(turnLock, "owner.json"));
+  assert(interrupted.status === 83 && owner.pid === interrupted.pid, "callback did not stop while holding the turn lock");
+  usageTurn("recovery-" + i, 100 + 10 * i, 10 + i, recoverySession);
+  assert(!fs.existsSync(turnLock), "recovery left the turn lock held");
+  assert(readJson(path.join(turnLock + ".dead." + owner.id, "owner.json")).id === owner.id,
+    "recovery must leave a unique tombstone for this dead owner");
+  expectTokens(testingJobFile, i * 10, i);
+}
+
+// Pause inside the first post-hook usage write. Let the second process either
+// reach the lock wait or finish completely before unblocking the first one.
+const overlapSession = randomUUID();
+const pauseCycle = path.join(delayedHookDir, "pause-cycle.cjs");
+const writing = pauseCycle + ".writing", waiting = pauseCycle + ".waiting";
+fs.writeFileSync(pauseCycle, `
+  const fs = require("node:fs");
+  const notify = () => fs.writeFileSync(__filename + ".waiting", "");
+  if (process.argv[2] === "cycle" && process.env.BRIDGE_FIRST) {
+    fs.writeFileSync(__filename + ".writing", "");
+    const deadline = Date.now() + 10000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    while (!fs.existsSync(__filename + ".waiting") && Date.now() < deadline) Atomics.wait(wait, 0, 0, 10);
+  } else if (["codex-notify", "claude-statusline"].includes(process.argv[2]) && !process.env.BRIDGE_FIRST) {
+    const wait = Atomics.wait;
+    Atomics.wait = (...args) => { notify(); return wait(...args); };
+    process.once("exit", notify);
+  }
+`);
+async function overlapWrites(env, args, input, second) {
+  for (const flag of [writing, waiting]) fs.rmSync(flag, { force: true });
+  const overlapEnv = { ...env, NODE_OPTIONS: '--require="' + pauseCycle.replaceAll("\\", "/") + '"' };
+  const firstWrite = spawn(process.execPath, [bridge, ...args],
+    { cwd: project, env: { ...overlapEnv, BRIDGE_FIRST: "1" }, timeout: 20000 });
+  const firstExit = new Promise(resolve => firstWrite.once("close", resolve));
+  firstWrite.stdin.end(input);
+  try {
+    const deadline = Date.now() + 10000;
+    while (!fs.existsSync(writing) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert(fs.existsSync(writing), "first provider write did not reach cycle");
+    second(overlapEnv);
+  } finally {
+    fs.writeFileSync(waiting, "");
+    assert(await firstExit === 0, "first provider callback failed");
+  }
+}
+startTesting("TESTING", "--force");
+usageTurn("start", 100, 10, overlapSession);
+writeUsageSample(overlapSession, 110, 11);
+const overlapEnv = { ...usageEnv,
+  WEB_KIT_ORIGINAL_CODEX_NOTIFY_B64: Buffer.from(JSON.stringify([process.execPath, "-e", ""])).toString("base64") };
+await overlapWrites(overlapEnv, ["codex-notify", completedTurn(overlapSession, "first")], undefined, env => {
+  writeUsageSample(overlapSession, 120, 12);
+  run(process.execPath, [bridge, "codex-notify", completedTurn(overlapSession, "second")], { cwd: project, env });
+});
+expectTokens(testingJobFile, 20, 2);
+usageTurn("third", 130, 13, overlapSession);
+expectTokens(testingJobFile, 30, 3);
+
+// Both callback orders must keep Claude's last reliable counters. A delayed
+// lower sample must not erase the next interval or replace newer telemetry.
+for (const [first, second] of [[150, 180], [180, 150]]) {
+  const session = randomUUID();
+  const env = { ...claudeEnv, WEB_KIT_SUPERVISOR_ID: randomUUID() };
+  const payload = n => claudePayload(n, n / 10, n / 10, session);
+  const send = (n, source = env) => run(process.execPath, [bridge, "claude-statusline"],
+    { cwd: project, env: source, input: payload(n) });
+  startTesting("TESTING", "--force");
+  send(100);
+  await overlapWrites(env, ["claude-statusline"], payload(first), source => send(second, source));
+  expectTokens(testingJobFile, 80, 8);
+  assert(testing("chunk-next").action === "WORK", "overlapping Claude samples exhausted the budget");
+  const telemetry = readJson(path.join(guardedState, "telemetry", env.WEB_KIT_SUPERVISOR_ID + ".json"));
+  assert(telemetry.total_input_tokens === 180, "older Claude status replaced the newest sample");
+  const hook = `"${process.execPath}" -e "process.stdout.write(require('fs').existsSync(process.env.TURN_LOCK) ? 'locked' : 'free')"`;
+  const result = send(190, { ...env, TURN_LOCK: path.join(guardedState, "turns", env.WEB_KIT_SUPERVISOR_ID + ".json.lock"),
+    WEB_KIT_ORIGINAL_CLAUDE_STATUSLINE_B64: Buffer.from(JSON.stringify(hook)).toString("base64") });
+  assert(result.stdout === "free", "original Claude status command must run outside the turn lock");
+  expectTokens(testingJobFile, 90, 9);
+  assert(testing("chunk-next").action === "WORK", "Claude charged the interval twice");
+}
+
+// Only the unreported remainder of a manually recorded interval is automatic.
+const manualSession = randomUUID();
+startTesting("IMPLEMENTING", "--force");
+usageTurn("start", 100, 10, manualSession);
+writeUsageSample(manualSession, 110, 11);
+await delayedBoundary("manual-cycle", usageEnv, manualSession, () =>
+  testing("cycle", "--kind", "testing", "--input-tokens", "6"));
+expectTokens(testingJobFile, 10, 1);
+assert(readJson(testingJobFile).metrics.ai_cycles === 1, "manual cycle during notification counted twice");
+
 const delayedFailures = [];
 function rejectDelayedTransition(label) {
   if (!fs.existsSync(delayedRequestFile)) return;

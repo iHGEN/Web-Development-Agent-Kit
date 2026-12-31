@@ -110,6 +110,7 @@ try {
       `Unsafe Bun execution/reporting option must block publication: ${option}`);
   }
   for (const reporterOption of ["--test-reporter=./tests/lying-reporter.mjs", "--test-reporter=spec",
+    "--test-reporter=junit", "--test-reporter=dot", "--test-reporter=lcov",
     "--test-reporter ./tests/lying-reporter.mjs", "--test-reporter-destination=./report.log",
     "--test-reporter=tap --test-reporter=./tests/lying-reporter.mjs",
     "--test_reporter=./tests/lying-reporter.mjs", "--test_reporter ./tests/lying-reporter.mjs",
@@ -260,10 +261,16 @@ try {
   const script = path.join(project, ".agent-core", "bin", "changes-review.mjs");
   const args = [path.join(source, "bin", "web-kit-entry.js"), "review", "--project", project,
     "--auto-fix=true", "--request", "Review only current changes; fix confirmed bugs and open PR"];
-  const published = run(process.execPath, args);
+  const published = run(process.execPath, args, project, { WEB_KIT_REVIEW_TEST_MODE: "usage" });
   assert.equal(published.status, 0, published.stderr);
   assert.match(published.stdout, /Fresh post-fix review/);
   assert.match(published.stdout, /PR: https:\/\/github.com\/fixture\/project\/pull\/123/);
+  const usage = stderr => stderr.split("\n").filter(line => line.startsWith("[Web Kit] Review usage "))
+    .map(line => JSON.parse(line.slice("[Web Kit] Review usage ".length)));
+  const profile = usage(published.stderr);
+  assert.deepEqual(profile.map(item => item.phase), ["review", "fix", "verify", "re-review"]);
+  assert.deepEqual(profile.map(item => item.total_tokens), [112, 224, 336, 448]);
+  assert(profile.every(item => item.elapsed_ms >= 0 && item.cached_input_tokens === 60));
   const initialPrompt = fs.readFileSync(reviewPrompt, "utf8");
   assert.match(initialPrompt, /src\/feature\.js/);
   assert.doesNotMatch(initialPrompt, /old-unrelated\.js/, "Unrelated committed source appeared in current-review scope");
@@ -285,6 +292,36 @@ try {
   assert.equal(fs.readFileSync(path.join(project, "src", "feature.js"), "utf8"), worktreeBefore);
 
   fs.rmSync(capture);
+  for (const [limits, reason, starts] of [
+    [{ WEB_KIT_REVIEW_MAX_SESSIONS: "2" }, /session limit/, 2],
+    [{ WEB_KIT_REVIEW_MAX_TOKENS: "112", WEB_KIT_REVIEW_TEST_MODE: "usage" }, /token limit/, 1],
+    [{ WEB_KIT_REVIEW_MAX_TOKENS: "5000" }, /token usage unavailable/, 1],
+    [{ WEB_KIT_REVIEW_MAX_SECONDS: "1", WEB_KIT_REVIEW_TEST_MODE: "slow-review" }, /time limit/, 1],
+    [{ WEB_KIT_REVIEW_MAX_SESSIONS: "0" }, /must be a positive integer/, 0],
+  ]) {
+    const blocked = run(process.execPath, args, project, limits);
+    assert.notEqual(blocked.status, 0);
+    assert.match(blocked.stderr, reason);
+    assert.equal(usage(blocked.stderr).length, starts);
+    if (!limits.WEB_KIT_REVIEW_TEST_MODE) assert(usage(blocked.stderr).every(m => m.total_tokens === null));
+    assert(!fs.existsSync(capture));
+    assert.equal(git(["status", "--porcelain=v1"]), statusBefore);
+    assert.equal(git(["show", ":src/feature.js"]), stagedBefore);
+    assert.equal(fs.readFileSync(path.join(project, "src", "feature.js"), "utf8"), worktreeBefore);
+    cleanIsolatedWorktrees();
+  }
+  // Exercise the JSONL capture limit on both sides of 256 KiB. Errors
+  // 429, 503, 503 should stop at three attempts, while 503, 503 stops at two.
+  for (const [mode, attempts] of [
+    ["verbose-failure-247000", 3], ["verbose-failure-299000", 3], ["verbose-failure-299000-repeat", 2],
+  ]) {
+    const failed = run(process.execPath, [...args, "--no-pr"], project, { WEB_KIT_REVIEW_TEST_MODE: mode });
+    assert.notEqual(failed.status, 0);
+    assert.match(failed.stderr, /same checks failed twice/);
+    assert.equal(usage(failed.stderr).filter(item => item.phase === "verify").length, attempts, mode);
+    assert(!fs.existsSync(capture));
+    cleanIsolatedWorktrees();
+  }
   // A caller forwarding the exact user's shortcut must not silently lose
   // autofix merely because it omitted a duplicate CLI flag.
   const requestShortcut = [path.join(source, "bin", "web-kit-entry.js"), "review", "--project", project,
@@ -551,6 +588,10 @@ try {
       test: "node --test",
       posttest: "node test/integration-check.mjs > /dev/null 2>&1 || true",
     }],
+    ["masked-posttest-lifecycle", {
+      test: "node --test --test-reporter=junit",
+      posttest: "node test/integration-check.mjs > /dev/null 2>&1 || true",
+    }],
     ["masked-nested-lifecycle", {
       test: "npm run unit && node --test",
       preunit: "node test/audit.mjs > /dev/null 2>&1 || true",
@@ -563,6 +604,7 @@ try {
     const hiddenScript = run(process.execPath, args, project, { WEB_KIT_REVIEW_TEST_MODE: mode });
     assert.notEqual(hiddenScript.status, 0, `${mode} must reject masking in the npm package script`);
     assert.match(hiddenScript.stderr, /Auto-fix NOT READY/);
+    assert.equal(usage(hiddenScript.stderr)[3]?.phase, "fix", "Masked scripts must not qualify for evidence-only retry.");
     assert(!fs.existsSync(capture), `${mode} created a PR from a masked script`);
     assert.equal(ok("git", ["--git-dir", remote, "for-each-ref", "--format=%(refname):%(objectname)",
       "refs/heads/review-fix"], root), branchesBefore, `${mode} pushed a branch despite masked tests`);

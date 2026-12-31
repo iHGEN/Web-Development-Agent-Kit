@@ -343,7 +343,37 @@ else {
   assert.equal(args[args.indexOf("--add-dir") + 1], path.dirname(contextFile), "Claude must be able to read the private context and diff.");
 }
 const context = JSON.parse(fs.readFileSync(contextFile, "utf8"));
+if (context.scope === "FEATURES") {
+  assert(args.at(-1).includes("Review only the affected features."));
+  const patch = fs.readFileSync(context.change_evidence, "utf8");
+  if (mode === "repair-pairs") {
+    const expected = ["check.mjs", "dashboard.js", "inbox.js"];
+    if (context.previous_findings.some(f => f.id === "ICON")) expected.push("photo.js", "avatar.js");
+    assert.deepEqual(context.files, expected.sort());
+    for (const file of expected.filter(file => ["inbox.js", "photo.js"].includes(file))) {
+      assert(patch.includes(file));
+      if (file === "inbox.js" && fs.readFileSync("dashboard.js", "utf8").includes("|| 2")) {
+        assert.match(patch, /-export const value = 1;\r?\n\+export const value = 0;/);
+      } else assert.match(fs.readFileSync(file, "utf8"), /value = 2/);
+    }
+  } else {
+    assert.deepEqual(context.files, ["src/feature.js", "tests/feature.test.mjs"]);
+    assert(patch.includes("src/feature.js") && !patch.includes("docs/change-evidence.md"));
+  }
+  assert(!context.snapshot && !context.untracked_files, "Scoped review received the whole PR inventory.");
+  recordAudit({ kind: "review", pid: process.pid, run_id: runId, context_file: contextFile, change_evidence: context.change_evidence, provider, args });
+  const report = {
+    summary: "Inspected the changed source and its callers.", files_reviewed: context.files,
+    features_reviewed: context.affected, findings: [], verification_gaps: [],
+    prior_findings: context.previous_findings.map(({ id }) => ({ id, status: "RESOLVED", evidence: mode === "repair-pairs" ? "The caller now receives value 2." : "The handler compares booking.userId with user.id." })),
+  };
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(report) } }));
+  process.exit(0);
+}
 assert(context.original_intent && context.snapshot && context.report_schema, "Incomplete review context.");
+assert.equal(context.snapshot.publication_state, undefined, "Per-file publication hashes belong in the stored receipt.");
+assert.equal(context.snapshot.prior_findings, undefined, "Do not send findings twice to the reviewer.");
+assert(Array.isArray(context.previous_findings), "The reviewer must still receive every previous finding.");
 const repositoryPath = file => [context.snapshot.project_prefix, file].filter(Boolean).join("/");
 assert.deepEqual(context.specification, context.snapshot.specification, "Review context must preserve the registered specification identity and digests.");
 if (context.specification?.file) assert(fs.readFileSync(path.join(context.snapshot.repository_root || project, context.specification.file), "utf8").trim(), "The reviewer must read the registered specification, including ignored plan files.");
@@ -352,6 +382,35 @@ assert.equal(path.basename(context.change_evidence), "changes.patch");
 const changeEvidence = fs.readFileSync(context.change_evidence, "utf8");
 const sectionOrder = ["committed", "staged", "unstaged"].map(name => changeEvidence.indexOf(`\n# SECTION ${name}\n`));
 assert(sectionOrder.every((offset, index) => offset >= 0 && (index === 0 || offset > sectionOrder[index - 1])), "Complete ordered diff sections are missing.");
+if (mode === "repair-pairs") {
+  assert(changeEvidence.includes("dashboard.js") && changeEvidence.includes("inbox.js"));
+  if (context.previous_findings.some(f => f.id === "VIEW")) {
+    assert.match(fs.readFileSync("inbox.js", "utf8"), /value = 2/);
+    const report = {
+      schema_version: 1, summary: "Integration coverage is incomplete.", files_reviewed: context.snapshot.files,
+      requirements: context.requirements.map(({ id }) => ({ id, status: "BLOCKED", evidence: "Integration check unavailable." })),
+      scenarios: [], boundaries: [], findings: [], verification_gaps: ["Missing integration coverage."],
+      prior_findings: [{ id: "VIEW", status: "RESOLVED", evidence: "The inbox now exports 2." }],
+    };
+    console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(report) } }));
+    process.exit(0);
+  }
+  assert.match(fs.readFileSync("inbox.js", "utf8"), /value = 1/);
+  const report = {
+    schema_version: 1, summary: "Dashboard displays the wrong value.", files_reviewed: context.snapshot.files,
+    requirements: context.requirements.map(({ id }) => ({ id, status: "FAIL", evidence: "The displayed value is 1." })),
+    scenarios: context.requirements.flatMap(({ id }) => ["normal", "negative", "integration"].map(kind => ({
+      requirement_id: id, kind, status: "FAIL", scenario: "Load the inbox value", expected: "2", observed: "1",
+      evidence: "The dashboard exports the value from inbox.js.",
+    }))),
+    boundaries: [{ name: "Inbox to dashboard", status: "REVIEWED", files: ["inbox.js", "dashboard.js"], evidence: "Traced the dynamic import." }],
+    findings: [{ id: "VIEW", severity: "P2", file: "dashboard.js", line: 1, title: "Incorrect value",
+      trigger: "Render dashboard", impact: "Wrong value displayed", evidence: "Observed 1", recommendation: "Return 2." }],
+    prior_findings: [], verification_gaps: [],
+  };
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(report) } }));
+  process.exit(0);
+}
 assert(changeEvidence.includes(`diff --git a/${repositoryPath("src/feature.js")} b/${repositoryPath("src/feature.js")}`), "The actual source change is missing from the diff evidence.");
 if (process.platform !== "win32") {
   assert.equal(fs.statSync(path.dirname(contextFile)).mode & 0o777, 0o700);
@@ -430,3 +489,8 @@ if (mode === "stage") {
 const message = mode === "malformed" ? "{not-valid-json" : JSON.stringify(output);
 if (provider === "codex") { legacyNotification(); console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: message } })); }
 else console.log(JSON.stringify({ result: message }));
+if (provider === "codex" && mode === "report-usage") {
+  console.log(JSON.stringify({ type: "turn.completed", usage: {
+    input_tokens: 123, cached_input_tokens: 52, output_tokens: 27, unrelated_field: "discard"
+  } }));
+}

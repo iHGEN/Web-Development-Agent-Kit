@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { createQuality, ensureQuality, assertSpecificationReady, evaluateQuality, invalidateReview, QUALITY_COMMANDS, runQualityCommand } from "./quality-pipeline.mjs";
 import { runSpecKitImport, assertSpecKitArtifactsCurrent } from "./speckit-handoff.mjs";
+
+import { runChunks, budgetStop, refreshChunkProgress } from "./chunk-flow.mjs";
+import { chunkGuidance } from "./chunk-guidance.mjs";
+import { assertCoverage, isStopped } from "./chunk-state.mjs";
 
 const CLASSIFICATIONS = new Set(["SMALL", "MEDIUM", "LARGE"]);
 const JOB_STATUSES = new Set([
@@ -124,10 +129,13 @@ function withJobLock(file, write) {
 
 function nowIso() { return new Date().toISOString(); }
 function readJson(file, fallback = null) { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; } }
-function atomicWriteJson(file, value) {
+function atomicWriteJson(file, value, limit = Infinity) {
+  let data = JSON.stringify(value, null, 2) + "\n";
+  if (Buffer.byteLength(data) > limit) data = JSON.stringify(value) + "\n";
+  if (Buffer.byteLength(data) > limit) throw new Error("Job exceeds the review state size limit. Previous state retained.");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  fs.writeFileSync(tmp, data, "utf8");
   fs.renameSync(tmp, file);
 }
 function getArg(args, name) {
@@ -283,7 +291,7 @@ function appendEvidence(job, values, kind = "note") {
   for (const value of values) job.evidence.items.push({ kind, value: String(value), at: nowIso() });
   if (job.evidence.items.length > 200) job.evidence.items = job.evidence.items.slice(-200);
 }
-function loadJob(project, taskId) {
+export function loadJob(project, taskId) {
   const paths = statePaths(project, taskId);
   const job = readJson(paths.job, null);
   if (!job) throw new Error(`Job ${taskId} does not exist. Run 'start' first.`);
@@ -330,7 +338,7 @@ function jobSummary(job) {
     updated_at: job.updated_at,
   };
 }
-function writeJob(project, job) {
+export function writeJob(project, job) {
   const paths = statePaths(project, job.task_id);
   withJobLock(paths.job, () => {
     const previous = readJson(paths.job, null);
@@ -344,6 +352,7 @@ function writeJob(project, job) {
     if (IMPLEMENTATION_OR_LATER.has(job.status)) assertSpecKitArtifactsCurrent(project, job, { requirePlan: true });
     if (IMPLEMENTATION_OR_LATER.has(job.status) && job.quality?.required) assertSpecificationReady(job, project);
     if (IMPLEMENTATION_OR_LATER.has(job.status) && job.governance.plan_required) assertPlanReady(job);
+    if (IMPLEMENTATION_OR_LATER.has(job.status)) assertCoverage(job);
     if (job.status === "DONE") {
       const verdict = evaluateQuality(job, project);
       if (!verdict.ok) throw new Error("Quality gate blocked DONE: " + verdict.reasons.join(" "));
@@ -357,16 +366,18 @@ function writeJob(project, job) {
           acceptance_verified: verdict.total > 0 && verdict.total === verdict.verified,
           requirements_verified: verdict.verified,
           requirements_total: verdict.total,
+          wall_elapsed_ms: Math.max(0, Date.now() - Date.parse(job.created_at)),
           measured_elapsed_ms: Number(job.metrics?.reported_elapsed_ms || 0) || null,
         };
         job.completion_history ||= [];
         job.completion_history.push(snapshot);
         job.completion = snapshot;
+        if (job.chunks) job.next_action = "DONE";
       }
     }
     recalculate(job);
     job.revision = revision + 1;
-    atomicWriteJson(paths.job, job);
+    atomicWriteJson(paths.job, job, 1024 * 1024);
     loadedRevisions.set(job, job.revision);
   });
   writeEfficiency(project);
@@ -408,6 +419,16 @@ function prIntent(project, args) {
   const defaultBranch = remote.status === 0 ? remote.stdout.trim().replace(/^origin\//, "") : null;
   return defaultBranch ? branch !== defaultBranch : !["main", "master", "trunk", "develop"].includes(branch);
 }
+function setBudget(job, args) {
+  for (const [flag, field] of [["--token-budget", "token_limit"], ["--time-budget-ms", "time_limit_ms"]]) {
+    if (!hasArg(args, flag)) continue;
+    const value = numberArg(args, flag);
+    if (!Number.isSafeInteger(value) || value < 1) throw new Error(flag + " requires a positive integer.");
+    job.budget ??= {};
+    job.budget[field] = value;
+  }
+}
+
 function start(project, args) {
   const taskId = safeTaskId(getArg(args, "--task-id"));
   const classification = String(getArg(args, "--classification") || "MEDIUM").toUpperCase();
@@ -420,7 +441,9 @@ function start(project, args) {
   const governance = governanceFor(classification, highRisk);
   const job = {
     schema_version: 3,
+    incremental: true,
     task_id: taskId,
+    instance_id: randomUUID(),
     title: getArg(args, "--title") || taskId,
     classification,
     high_risk: highRisk,
@@ -448,6 +471,9 @@ function start(project, args) {
     created_at: nowIso(),
     updated_at: nowIso(),
   };
+  const targets = getAllArgs(args, "--file");
+  if (targets.length) job.target_files = targets.slice(0, 64);
+  setBudget(job, args);
   appendEvidence(job, getAllArgs(args, "--evidence"), "start");
   // Explicit --force may replace a prior job; retain its current revision for the write lease.
   loadedRevisions.set(job, Number(readJson(paths.job, null)?.revision || 0));
@@ -470,7 +496,9 @@ function update(project, args) {
     throw new Error("DONE jobs are immutable. Use --reopen with an explicit non-DONE --status before changing validation, review, implementation, or plan state.");
   }
 
+  setBudget(job, args);
   const requestedStatus = getArg(args, "--status");
+  const wasStopped = isStopped(job.status);
   // A local task can become PR-bound later, but cannot downgrade a PR-bound
   // task to bypass its scope/review completion gate.
   if (hasArg(args, "--pr-bound")) job.pr_bound = true;
@@ -526,6 +554,7 @@ function update(project, args) {
     if (normalized === "PLANNING" && !job.governance.plan_required) throw new Error("SMALL/non-plan job cannot enter PLANNING; route to implementation instead.");
     if (IMPLEMENTATION_OR_LATER.has(normalized) && job.governance.plan_required) assertPlanReady(job);
     if (normalized === "DONE" && job.final_validation.status !== "PASS") throw new Error("DONE requires final validation PASS.");
+    if (isStopped(normalized) && normalized !== job.status) job.next_action = normalized;
     job.status = normalized;
     job.current_phase = normalized;
   }
@@ -538,10 +567,19 @@ function update(project, args) {
     }
   }
   const next = getArg(args, "--next");
+  let resumedChunk;
+  if ((wasStopped || reopening) && !isStopped(job.status)) {
+    // Replanning must remain possible even if the old inputs are unusable.
+    if (job.chunks && IMPLEMENTATION_OR_LATER.has(job.status)) resumedChunk = refreshChunkProgress(project, job);
+    else job.next_action = job.status;
+  }
   if (next) job.next_action = next;
 
   const implTotal = numberArg(args, "--implementation-total");
   const implCompleted = numberArg(args, "--implementation-completed");
+  if (job.chunks && (implTotal !== null || implCompleted !== null || hasArg(args, "--active"))) {
+    throw new Error("Use chunk-verify to advance a chunk plan.");
+  }
   if (implTotal !== null) job.implementation.total = Math.max(0, Math.floor(implTotal));
   if (implCompleted !== null) job.implementation.completed = Math.max(0, Math.floor(implCompleted));
   if (job.implementation.total && job.implementation.completed > job.implementation.total) throw new Error("implementation completed cannot exceed total");
@@ -561,7 +599,7 @@ function update(project, args) {
   if (hasArg(args, "--replan")) job.metrics.replans += 1;
   if (hasArg(args, "--handoff")) job.metrics.handoffs += 1;
   writeJob(project, job);
-  return job;
+  return resumedChunk ? { ...job, next_chunk: resumedChunk } : job;
 }
 function planValidate(project, args) {
   const taskId = safeTaskId(getArg(args, "--task-id"));
@@ -578,6 +616,7 @@ function planValidate(project, args) {
   if (result === "APPROVED") {
     assertSpecKitArtifactsCurrent(project, job, { requirePlan: true });
     assertSpecificationReady(job, project);
+    assertCoverage(job);
   }
   if (result === "APPROVED" && Number(job.plan.bullets || 0) < Number(job.governance.min_plan_bullets || 0)) {
     throw new Error(`${job.governance.plan_mode} plan requires at least ${job.governance.min_plan_bullets} bullets before approval.`);
@@ -605,8 +644,13 @@ function planValidate(project, args) {
 function cycle(project, args) {
   const taskId = safeTaskId(getArg(args, "--task-id"));
   const kind = String(getArg(args, "--kind") || "").toLowerCase();
-  if (!CYCLE_KINDS.has(kind)) throw new Error(`--kind must be one of: ${[...CYCLE_KINDS].join(", ")}`);
+  const usageOnly = hasArg(args, "--usage-only");
+  if (usageOnly ? kind : !CYCLE_KINDS.has(kind)) throw new Error(`Choose --usage-only or --kind one of: ${[...CYCLE_KINDS].join(", ")}`);
   const { job } = loadJob(project, taskId);
+  const expectedInstance = getArg(args, "--expected-instance");
+  if (expectedInstance !== null && expectedInstance !== (job.instance_id ?? "legacy")) {
+    throw new Error("Task was replaced before its provider cycle could be recorded.");
+  }
   if (job.status === "DONE") throw new Error("DONE jobs are immutable. Reopen the job before recording more cycles.");
   if (kind === "implementation" && job.governance.plan_required) assertPlanReady(job);
 
@@ -626,6 +670,13 @@ function cycle(project, args) {
     }
   }
 
+  const m = job.metrics;
+  for (const [field, value] of Object.entries(reported)) m[field] += value;
+  if (usageOnly) {
+    if (!Object.keys(reported).length || actionKey || evidence.length) throw new Error("--usage-only requires telemetry without progress evidence.");
+    writeJob(project, job);
+    return job;
+  }
   if (kind === "discovery" && job.status === "QUEUED") {
     job.status = "DISCOVERING";
     job.current_phase = "DISCOVERING";
@@ -638,8 +689,6 @@ function cycle(project, args) {
   }
   if (kind === "implementation") recordImplementationAuthor(job, job.current_agent);
 
-  const m = job.metrics;
-  for (const [field, value] of Object.entries(reported)) m[field] += value;
   m.ai_cycles += 1;
   if (["planning", "routing", "prose"].includes(kind) && Number.isInteger(m.meta_work_cycles)) {
     m.meta_work_cycles += 1;
@@ -726,11 +775,36 @@ function show(project, args) {
     workflow_efficiency: readJson(paths.efficiency, null),
   };
 }
+// Register one focused requirement and one npm check in a single revision.
+// Neither mutation is published if the other fails validation.
+function prepareSmall(project, args) {
+  const { job } = loadJob(project, safeTaskId(getArg(args, "--task-id")));
+  if (job.governance.plan_required || !["QUEUED", "DISCOVERING"].includes(job.status)) {
+    throw new Error("prepare-small requires a new, low-risk SMALL task.");
+  }
+  const stage = (name, flags) => runQualityCommand(project, name,
+    ["--task-id=" + job.task_id, "--compact", ...flags.map(f => f + "=" + (getArg(args, f) || ""))],
+    () => ({ job }), () => {});
+  stage("requirement-add", ["--id", "--description", "--acceptance"]);
+  stage("check-require", ["--script"]);
+  job.status = job.current_phase = "IMPLEMENTING";
+  job.current_agent = getArg(args, "--agent") || "implementer";
+  recordImplementationAuthor(job, job.current_agent);
+  job.next_action = "Implement the focused change and run the declared check.";
+  return writeJob(project, job);
+}
+
 function printHelp() {
   console.log(`Web Kit Work Progress\n\nCommands:\n  start --task-id <id> --classification SMALL|MEDIUM|LARGE [--title <text>] [--high-risk] [--pr-bound|--local-only|--review-only]\n  update --task-id <id> [--status IMPLEMENTING] [--agent <role>] [--implementation-total N] [--implementation-completed N]\n         [--files-changed N] [--tests-added N] [--tests-total N] [--tests-passing N] [--build PASS|FAIL]\n         [--plan-status APPROVED] [--plan-bullets N] [--plan-version N] [--review PASS|FAIL] [--final-validation PASS|FAIL]\n         [--evidence <text>]... [--next <text>] [--replan] [--handoff] [--reopen] [--pr-bound]\n  plan-validate --task-id <id> --result APPROVED|REVISE|REJECTED --validator <independent-role> --evidence <text>...\n  cycle --task-id <id> --kind discovery|planning|routing|implementation|testing|review|validation|prose [--evidence <text>]...
         [--action-key <operation-id> --outcome progress|no-progress] [--tool-calls N] [--elapsed-ms N]
-        [--input-tokens N] [--output-tokens N]\n  project-update --area <name> --progress <0..100> --evidence <text> [--status <status>] [--weight N]\n  show [--task-id <id>]
+        [--input-tokens N] [--output-tokens N]
+  cycle --task-id <id> --usage-only --input-tokens N --output-tokens N\n  project-update --area <name> --progress <0..100> --evidence <text> [--status <status>] [--weight N]\n  show [--task-id <id>]
   spec-set --task-id <id> --file <project-relative-spec.md>
+  prepare-small --task-id <id> --id REQ-001 --description <text> --acceptance <criteria> --script <npm-script> [--agent <name>]
+  chunk-plan --task-id <id> --chunks '<JSON array of {id,goal,files,check,depends_on?,requirements?,skills?}>' [--integration <check>]
+  chunk-next --task-id <id>
+  chunk-verify --task-id <id> --id <active-chunk> [--changed <new environment evidence>]
+  Use --compact for short success receipts. start/update may set --token-budget N and --time-budget-ms N.
   requirement-add --task-id <id> --id REQ-001 --description <text> --acceptance <testable-criteria>
   requirement-revise --task-id <id> --id REQ-001 --description <text> --acceptance <testable-criteria> --evidence <reason>
   speckit-import --task-id <id> --feature specs/<feature-name>
@@ -744,33 +818,65 @@ function printHelp() {
   report|audit --task-id <id>; benchmark --task-id <id> --against <other-id>\n\nOptions:\n  --project <path>   Project root, default current directory.\n\nFeature branches default to PR-bound work; use explicit --local-only/--review-only for those tasks. Detached HEAD needs explicit intent. Run code-review.mjs to produce the structured review artifact. Progress is evidence-weighted. SMALL skips formal planning, MEDIUM requires 3-6 approved bullets, LARGE/high-risk requires independent validator provenance for the current plan version, DONE is immutable unless explicitly reopened, two consecutive post-discovery meta-only cycles trigger the anti-slop guard, and two consecutive tagged attempts of the same no-progress action trigger a repeated-action alert. Telemetry fields are optional and must not be invented.`);
 }
 
-const args = process.argv.slice(2);
-const command = args[0];
-if (command === "check-require") {
-  // Child arguments are opaque, even when named --project, --help or --script.
-  // Normalize before any outer option lookup so their meaning stays with the
-  // registered command. Keep a trailing --arg for its missing-value error.
-  for (let i = 1; i < args.length - 1; i++) {
-    if (args[i] === "--arg") args.splice(i, 2, "--arg=" + args[i + 1]);
+// Scoped reviews share the revision lock and the same job invariants.
+if (process.argv[1] && pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url) main();
+
+function main() {
+  const args = process.argv.slice(2);
+  const command = args[0];
+  if (command === "check-require") {
+    // Child arguments are opaque, even when named --project, --help or --script.
+    // Normalize before any outer option lookup so their meaning stays with the
+    // registered command. Keep a trailing --arg for its missing-value error.
+    for (let i = 1; i < args.length - 1; i++) {
+      if (args[i] === "--arg") args.splice(i, 2, "--arg=" + args[i + 1]);
+    }
   }
-}
-const project = path.resolve(getArg(args, "--project") || ".");
-try {
-  if (!command || command === "help" || hasArg(args, "--help") || hasArg(args, "-h")) { printHelp(); process.exitCode = 0; }
-  else {
-    let result;
-    if (command === "start") result = start(project, args.slice(1));
-    else if (command === "update") result = update(project, args.slice(1));
-    else if (command === "plan-validate") result = planValidate(project, args.slice(1));
-    else if (command === "cycle") result = cycle(project, args.slice(1));
-    else if (command === "project-update") result = projectUpdate(project, args.slice(1));
-    else if (command === "show") result = show(project, args.slice(1));
-    else if (command === "speckit-import") result = runSpecKitImport(project, args.slice(1), loadJob, writeJob);
-    else if (QUALITY_COMMANDS.has(command)) result = runQualityCommand(project, command, args.slice(1), loadJob, writeJob);
-    else throw new Error(`Unknown command: ${command}`);
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  const project = path.resolve(getArg(args, "--project") || ".");
+  try {
+    if (!command || command === "help" || hasArg(args, "--help") || hasArg(args, "-h")) { printHelp(); process.exitCode = 0; }
+    else {
+      let result;
+      if (command === "start") result = start(project, args.slice(1));
+      else if (command === "prepare-small") result = prepareSmall(project, args.slice(1));
+      else if (["chunk-plan", "chunk-next", "chunk-verify"].includes(command)) {
+        const { job } = loadJob(project, safeTaskId(getArg(args, "--task-id")));
+        if (job.status === "DONE" && command !== "chunk-next") throw new Error("DONE jobs are immutable.");
+        if (command === "chunk-verify") {
+          assertPlanReady(job);
+          assertSpecKitArtifactsCurrent(project, job, { requirePlan: true });
+          if (job.quality.required) assertSpecificationReady(job, project);
+        }
+        result = runChunks(project, command, job, name => getArg(args, name), writeJob);
+        if (result.result && result.result.status !== "PASS") process.exitCode = 1;
+      }
+      else if (command === "update") result = update(project, args.slice(1));
+      else if (command === "plan-validate") result = planValidate(project, args.slice(1));
+      else if (command === "cycle") result = cycle(project, args.slice(1));
+      else if (command === "project-update") result = projectUpdate(project, args.slice(1));
+      else if (command === "show") result = show(project, args.slice(1));
+      else if (command === "speckit-import") result = runSpecKitImport(project, args.slice(1), loadJob, writeJob);
+      else if (QUALITY_COMMANDS.has(command)) result = runQualityCommand(project, command, args.slice(1), loadJob, writeJob);
+      else throw new Error(`Unknown command: ${command}`);
+      if (["start", "prepare-small", "update", "cycle", "plan-validate"].includes(command)) {
+        const job = result;
+        if (hasArg(args, "--compact")) {
+          result = { task_id: job.task_id, status: job.status, pr_bound: job.pr_bound, progress: job.progress };
+        }
+        const stop = budgetStop(job);
+        if (stop && job.status !== "DONE") result.stop = stop;
+        if (command === "update" && job.chunks && (job.next_chunk || ["IMPLEMENTING", "FIXING"].includes(job.status))) {
+          result.next_chunk = job.next_chunk || runChunks(project, "chunk-next", job, () => null, writeJob);
+        } else if (command === "start" || command === "prepare-small") {
+          const files = job.target_files || getAllArgs(args, "--file");
+          result.guidance = chunkGuidance(project, { title: job.title, files, taskId: job.task_id });
+          if (job.quality.required) result.guidance.planning = "Split independent outcomes with chunk-plan before plan-validate.";
+        }
+      }
+      process.stdout.write(`${JSON.stringify(result, null, hasArg(args, "--compact") ? 0 : 2)}\n`);
+    }
+  } catch (error) {
+    console.error(`Work Progress error: ${error.message}`);
+    process.exitCode = 1;
   }
-} catch (error) {
-  console.error(`Work Progress error: ${error.message}`);
-  process.exitCode = 1;
 }

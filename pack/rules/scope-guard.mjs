@@ -13,6 +13,7 @@ function parseArgs(argv) {
   const options = { allow: [] };
   for (let i = 0; i < rest.length; i++) {
     const key = rest[i];
+    if (command === "check" && key === "--compact") { options.compact = true; continue; }
     if (!key.startsWith("--") || i + 1 >= rest.length) throw new Error(`Invalid argument: ${key}`);
     const value = rest[++i];
     if (key === "--allow") options.allow.push(value);
@@ -78,13 +79,16 @@ function currentBranch(project) {
   return gitText(project, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
 }
 
-function statusEntries(project, statePrefix) {
+function statusEntries(project, statePrefix, tracked) {
   const entries = new Map();
-  const tracked = trackedStateFiles(project, null, statePrefix);
   for (const record of gitPaths(project, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"])) {
     if (record.length < 4 || record[2] !== " ") throw new Error("Could not parse git status safely");
     const file = record.slice(3);
-    if (!isGeneratedState(file, tracked, statePrefix)) entries.set(file, record.slice(0, 2));
+    if (file.startsWith(statePrefix)) {
+      tracked ??= trackedStateFiles(project, null, statePrefix);
+      if (isGeneratedState(file, tracked, statePrefix)) continue;
+    }
+    entries.set(file, record.slice(0, 2));
   }
   return entries;
 }
@@ -192,9 +196,9 @@ function contentEditAllowed(project, file, before, status, indexEntries) {
 }
 
 function snapshotExisting(project, statePrefix) {
-  const entries = statusEntries(project, statePrefix);
   const indexEntries = indexSnapshot(project);
   const headPaths = new Set(gitPaths(project, ["ls-tree", "-r", "-t", "--name-only", "-z", "HEAD"]));
+  const entries = statusEntries(project, statePrefix, { has: file => headPaths.has(file) || indexEntries.has(file) });
   return Object.fromEntries([...entries].map(([file, status]) => {
     const snapshot = { status, fingerprint: fingerprint(project, file, status) };
     // A tracked dirty file can have distinct staged and working-tree versions.
@@ -208,18 +212,20 @@ function snapshotExisting(project, statePrefix) {
   }));
 }
 
-function changePaths(project, base, statePrefix, head = "HEAD") {
+function captureChanges(project, base, statePrefix, head = "HEAD") {
   const mergeBase = gitText(project, ["merge-base", base, head]);
-  const committed = gitPaths(project, ["diff", "--name-only", "--no-renames", "-z", mergeBase, head]);
+  const committed = mergeBase === head ? [] : gitPaths(project, ["diff", "--name-only", "--no-renames", "-z", mergeBase, head]);
   const staged = gitPaths(project, ["diff", "--cached", "--name-only", "--no-renames", "-z", head]);
   const unstaged = gitPaths(project, ["diff", "--name-only", "--no-renames", "-z"]);
   // A committed deletion is still a real PR change even after the path vanished
   // from HEAD and the index. Preserve paths tracked at the comparison baseline.
-  const tracked = trackedStateFiles(project, mergeBase, statePrefix, head);
-  const untracked = gitPaths(project, ["ls-files", "--others", "--exclude-standard", "-z"])
-    .filter(file => !isGeneratedState(file, tracked, statePrefix));
-  return [...new Set([...committed, ...staged, ...unstaged, ...untracked])]
-    .filter(file => !isGeneratedState(file, tracked, statePrefix)).sort();
+  const untracked = gitPaths(project, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  let paths = [...new Set([...committed, ...staged, ...unstaged, ...untracked])];
+  if (paths.some(file => file.startsWith(statePrefix))) {
+    const tracked = trackedStateFiles(project, mergeBase === head ? null : mergeBase, statePrefix, head);
+    paths = paths.filter(file => !isGeneratedState(file, tracked, statePrefix));
+  }
+  return { paths: paths.sort(), mergeBase, staged, unstaged: new Set(unstaged) };
 }
 
 function normalizedWorkingEntry(project, file, indexEntries) {
@@ -264,8 +270,10 @@ function publicationState(project, paths, head, indexEntries) {
   }));
 }
 
-function changeDigest(project, base, paths, head, indexEntries, workingEntries) {
-  const mergeBase = gitText(project, ["merge-base", base, head]);
+function changeDigest(project, changes, head, indexEntries, workingEntries) {
+  // Use the same path inventory for scope and evidence within this one check.
+  // Never reuse snapshots across commands, test runs or provider sessions.
+  const { paths, mergeBase, staged, unstaged } = changes;
   const hash = crypto.createHash("sha256");
   hash.update("web-kit-pr-diff-v2\0");
   hash.update(mergeBase);
@@ -281,9 +289,7 @@ function changeDigest(project, base, paths, head, indexEntries, workingEntries) 
   // Keep staged-only code visible when the index and working tree disagree.
   // Do not include the index when it matches the worktree: that would cause a
   // redundant review for a normal add/commit with no content change.
-  const staged = new Set(gitPaths(project, ["diff", "--cached", "--name-only", "--no-renames", "-z", head]));
-  const unstaged = new Set(gitPaths(project, ["diff", "--name-only", "--no-renames", "-z"]));
-  const divergent = [...staged].filter(file => unstaged.has(file)).sort();
+  const divergent = staged.filter(file => unstaged.has(file)).sort();
   if (divergent.length) {
     for (const file of divergent) {
       hash.update("staged-version\0");
@@ -298,7 +304,7 @@ function changeDigest(project, base, paths, head, indexEntries, workingEntries) 
   // Include only PR changes that differ from Git-normalized working content:
   // equivalent add/commit (including CRLF) must preserve the review identity.
   const relevant = new Set(paths);
-  const committed = gitPaths(project, ["diff", "--raw", "--no-abbrev", "--no-ext-diff", "--no-renames",
+  const committed = mergeBase === head ? [] : gitPaths(project, ["diff", "--raw", "--no-abbrev", "--no-ext-diff", "--no-renames",
     "--ignore-submodules=none", "-z", mergeBase, head]);
   for (let i = 0; i < committed.length; i += 2) {
     const metadata = /^:\d{6} (\d{6}) [a-f0-9]{40,64} ([a-f0-9]{40,64}) [A-Z]$/.exec(committed[i]);
@@ -365,8 +371,10 @@ function writeManifest(file, value) {
 function check(project, manifest, statePrefix) {
   if (currentBranch(project) !== manifest.branch) throw new Error(`Task is locked to branch ${manifest.branch}`);
   const head = gitText(project, ["rev-parse", "--verify", "HEAD"]);
-  const changed = changePaths(project, manifest.base, statePrefix, head);
-  const status = statusEntries(project, statePrefix);
+  const changes = captureChanges(project, manifest.base, statePrefix, head);
+  const changed = changes.paths;
+  const preexisting = Object.entries(manifest.preexisting);
+  const status = preexisting.length ? statusEntries(project, statePrefix) : null;
   const indexEntries = indexSnapshot(project);
   const preexistingChanged = [];
   const authorizedChanges = [];
@@ -380,7 +388,7 @@ function check(project, manifest, statePrefix) {
       }
       return entry.path;
     }));
-  for (const [file, before] of Object.entries(manifest.preexisting)) {
+  for (const [file, before] of preexisting) {
     if (before.status !== "??" && !Object.hasOwn(before, "index_entry")) {
       // Older locks did not record staged data. Do not silently certify that
       // user work was preserved when the original index state is unknowable.
@@ -405,7 +413,7 @@ function check(project, manifest, statePrefix) {
   if (!taskChanges.length) errors.push("No task changes found for a pre-PR review.");
   const publication = publicationState(project, changed, head, indexEntries);
   const workingEntries = new Map(publication.map(entry => [entry.file, entry.working_entry]));
-  const change = changeDigest(project, manifest.base, changed, head, indexEntries, workingEntries);
+  const change = changeDigest(project, changes, head, indexEntries, workingEntries);
   if (gitText(project, ["rev-parse", "--verify", "HEAD"]) !== head) throw new Error("HEAD changed while collecting scope publication evidence");
   return {
     verdict: errors.length ? "FAIL" : "PASS",
@@ -480,7 +488,7 @@ function main() {
         }
       } else {
         if (latest.allowed_paths.includes(extra)) throw new Error("Path is already allowed");
-        if (extra in latest.preexisting || changePaths(root, latest.base, statePrefix).includes(extra)) {
+        if (extra in latest.preexisting || captureChanges(root, latest.base, statePrefix).paths.includes(extra)) {
           throw new Error("Cannot retroactively approve an already dirty/changed path");
         }
         latest.allowed_paths.push(extra);
@@ -501,7 +509,10 @@ function main() {
 
   const manifest = readManifest(file, context);
   const report = check(root, manifest, statePrefix);
-  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  const output = options.compact && report.verdict === "PASS"
+    ? { verdict: report.verdict, task_id: report.task_id, change_digest: report.change_digest, intended_changes: report.intended_changes }
+    : report;
+  process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
   if (report.verdict !== "PASS") process.exitCode = 1;
 }
 
