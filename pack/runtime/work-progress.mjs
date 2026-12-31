@@ -360,7 +360,8 @@ function writeJob(project, job) {
           task_digest: verdict.task_digest || null,
           change_digest: verdict.change_digest || null,
           files_changed: verdict.files_changed || null,
-          proof_of_done: job.proof?.required ? "VERIFIED" : "NOT_APPLICABLE",
+          // Without a starting snapshot nobody can say that a review-only task changed nothing.
+          proof_of_done: job.proof?.required ? "VERIFIED" : job.proof && !job.proof.baseline ? "UNVERIFIED" : "NOT_APPLICABLE",
           gate: "PASS",
           acceptance_verified: verdict.total > 0 && verdict.total === verdict.verified,
           requirements_verified: verdict.verified,

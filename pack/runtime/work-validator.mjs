@@ -81,7 +81,7 @@ Decide, for every requirement, whether the code in this project really does it. 
 Rules:
 - PASS only if you found the implementation and it is connected to the rest of the app. A new file nothing uses, a stub, a hard-coded result, a TODO, or a test that checks nothing is not finished.
 - Answer every requirement ID exactly once and add no other IDs.
-- Every PASS needs evidence: a file path as listed in files_changed or relative to the current folder, and a short exact quote (at least 8 characters, or the whole file if it is shorter) copied from that file. For removed code, quote the removed line and name the file it was removed from. For a deleted file quote exactly "deleted file: <path>". For a changed file without readable text, such as an image, quote exactly "changed file: <path>".
+- Every PASS needs evidence: a file path as listed in files_changed or relative to the current folder, and a short exact quote (at least 8 characters, or the whole file if it is shorter) copied from that file. For removed code, quote the removed line and name the file it was removed from. For a deleted file quote exactly "deleted file: <path>". For a changed file without readable text, such as an image or a separate Git repository, quote exactly "changed file: <path>".
 - Each PASS needs a quote from a changed file, and at least one quote in your answer must be text that this change added or removed. Your quotes are checked by a program.
 - A check's ID proves nothing. Judge it by what was executed.
 - FAIL if it is missing, partial, or wrong. UNCLEAR if you cannot tell. Never guess PASS.

@@ -357,7 +357,7 @@ Agents sometimes report work they did not finish. Every new task now records a s
 
 | Check | Who decides |
 |---|---|
-| Files really changed since the task started | Measured from the whole Git repository, including shared packages outside the app (or file contents without Git) |
+| Files really changed since the task started | Measured from the whole Git repository, including shared packages outside the app and files inside Git submodules (or file contents without Git) |
 | Tests pass on the current code | Executed by Web Kit |
 | Each requirement, and the whole original request, is really implemented and connected | A separate read-only AI session |
 | The validator's evidence is real | Web Kit checks that every quoted line exists and that the change itself is quoted |

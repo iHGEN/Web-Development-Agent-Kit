@@ -56,7 +56,8 @@ export function enterImplementation(job, project, agent, verify) {
   if (!agent) return;
   if (job.proof?.required) {
     adoptName(job, agent);
-    const previous = job.implementation.last_author;
+    // A pending transfer names its sender even if nobody was implementing yet.
+    const previous = job.implementation.last_author || job.transfer?.from;
     if (previous === agent) {
       // Resuming after passing the work on means new work, so that transfer is void.
       if (job.transfer?.from === agent) { delete job.transfer; job.handoff_revision = Number(job.handoff_revision || 0) + 1; }
@@ -69,6 +70,7 @@ export function enterImplementation(job, project, agent, verify) {
       const reasons = verify(job, project, transfer.status === "UNFINISHED");
       if (reasons.length) refuse(reasons.join(" "));
       delete job.transfer;
+      if (!job.implementation.last_author) recordImplementationAuthor(job, previous);
     }
   }
   recordImplementationAuthor(job, agent);

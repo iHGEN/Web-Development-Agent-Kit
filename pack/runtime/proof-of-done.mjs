@@ -3,12 +3,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 
 const MAX_FILES = 5000;
 const MAX_HASH_BYTES = 64 * 1024 * 1024;
-const MAX_TEXT_BYTES = 256 * 1024;
-const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
+const MAX_TEXT_BYTES = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 const SKIP_DIRS = new Set([".git", ".agent-core", ".agents", ".specify", "node_modules", "vendor", "dist",
   "build", "coverage", ".next", ".cache", "graphify-out", ".venv", "target"]);
 const sha = value => crypto.createHash("sha256").update(value).digest("hex");
@@ -43,6 +44,14 @@ export function resolveNamedFile(project, baseline, changes, file) {
   const prefix = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(project)).split(path.sep).join("/");
   return prefix && !prefix.startsWith("..") ? prefix + "/" + file : file;
 }
+const run = (cwd, args) => spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true, timeout: 20000, maxBuffer: 32 * 1024 * 1024 });
+const isRepository = dir => fs.existsSync(path.join(dir, ".git")) && git(dir, ["rev-parse", "--show-prefix"]).trim() === "";
+const emptyTree = root => git(root, ["hash-object", "-w", "-t", "tree", "--stdin"], { input: "" }).trim();
+function headCommit(root) {
+  const head = run(root, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  if (head.error) throw new Error("Cannot measure task changes with Git: " + head.error.message);
+  return head.status === 0 ? head.stdout.trim() : emptyTree(root);
+}
 function fileHash(project, relative) {
   const file = path.join(project, relative);
   let stat;
@@ -50,9 +59,8 @@ function fileHash(project, relative) {
   catch (error) { if (["ENOENT", "ENOTDIR"].includes(error.code)) return null; throw error; }
   if (stat.isSymbolicLink()) return "link:" + sha(fs.readlinkSync(file));
   if (stat.isDirectory()) {
-    // A submodule or nested repository: its commit and its own edits are the content.
-    const state = ["rev-parse HEAD", "status --porcelain"].map(command => spawnSync("git", command.split(" "), { cwd: file, encoding: "utf8", windowsHide: true, timeout: 20000 }).stdout);
-    return "directory:" + sha(JSON.stringify(state));
+    // Only the commit of a submodule or nested repository. Its files are measured one by one.
+    return isRepository(file) ? "commit:" + headCommit(file) : "directory";
   }
   if (!stat.isFile()) return "other";
   if (stat.size > MAX_HASH_BYTES) return `large:${stat.size}:${stat.mtimeMs}`;
@@ -63,7 +71,11 @@ function differsFrom(root, commit) {
   const list = output => output.split("\0").filter(Boolean);
   const changed = list(git(root, ["diff", "--name-only", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", "-z", commit, "--"]));
   const untracked = list(git(root, ["ls-files", "--others", "--exclude-standard", "-z"]));
-  const files = [...new Set([...changed, ...untracked])].filter(file => !kitFile(file)).sort();
+  // Git does not look inside a submodule folder that is not checked out, so list its files here.
+  const links = list(git(root, ["ls-files", "--stage", "-z"])).filter(entry => entry.startsWith("160000 ")).map(entry => entry.slice(entry.indexOf("\t") + 1));
+  const loose = links.filter(link => fs.statSync(path.join(root, link), { throwIfNoEntry: false })?.isDirectory() && !isRepository(path.join(root, link)))
+    .flatMap(link => plainFiles(path.join(root, link)).map(file => link + "/" + file));
+  const files = [...new Set([...changed, ...untracked, ...loose])].filter(file => !kitFile(file)).sort();
   if (files.length > MAX_FILES) throw new Error("Task changes exceed " + MAX_FILES + " files; cannot measure them safely.");
   return files;
 }
@@ -84,29 +96,34 @@ function plainFiles(project) {
 }
 const hashes = (project, files) => Object.fromEntries(files.map(file => [file, fileHash(project, file)]));
 
-const snapshotFile = (project, hash) => path.join(project, ".agent-core", "state", "snapshots", hash.replace(/[^a-z0-9]/gi, "-"));
-function readText(file, limit = MAX_TEXT_BYTES) {
+const snapshotFile = (project, hash) => path.join(project, ".agent-core", "state", "snapshots", hash.replace(/[^a-z0-9]/gi, "-") + ".gz");
+function readText(file) {
   try {
     const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.size > limit) return null;
+    if (!stat.isFile() || stat.size > MAX_TEXT_BYTES) return null;
     const content = fs.readFileSync(file);
     return content.includes(0) ? null : content.toString("utf8");
   } catch (error) { if (["ENOENT", "ENOTDIR"].includes(error.code)) return null; throw error; }
 }
 // Git cannot return text that was never committed, so keep a bounded copy of it.
 // Without this, one agent's uncommitted work looks like the next agent's work.
-function keepStartingText(project, root, files) {
-  let total = 0;
-  for (const [file, hash] of Object.entries(files)) {
+function keepStartingText(project, root, baseline, used = { bytes: 0 }) {
+  for (const [name, nested] of Object.entries(baseline.repositories || {})) keepStartingText(project, path.join(root, name), nested, used);
+  for (const [file, hash] of Object.entries(baseline.files)) {
     if (!hash || secretFile(file)) continue;
-    const text = readText(path.join(root, file));
-    if (text === null || (total += Buffer.byteLength(text)) > MAX_SNAPSHOT_BYTES) continue;
+    const full = path.join(root, file);
+    const stat = fs.lstatSync(full);
+    if (stat.isDirectory() || stat.size > MAX_TEXT_BYTES) continue;
+    // A link's text is its target. A binary file is known to have held no text.
+    const text = stat.isSymbolicLink() ? fs.readlinkSync(full) : readText(full) ?? "";
+    if (used.bytes + Buffer.byteLength(text) > MAX_SNAPSHOT_BYTES) continue;
+    used.bytes += Buffer.byteLength(text);
     const target = snapshotFile(project, hash);
     if (fs.existsSync(target)) continue;
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(path.join(path.dirname(target), ".gitignore"), "*\n");
     const temporary = target + ".tmp-" + process.pid;
-    fs.writeFileSync(temporary, text);
+    fs.writeFileSync(temporary, zlib.gzipSync(text));
     fs.renameSync(temporary, target);
   }
 }
@@ -114,48 +131,85 @@ function keepStartingText(project, root, files) {
 // Taken when the task starts and after each verified step. Work that already
 // existed is recorded so it can never be presented as new work.
 export function captureBaseline(project, { keepText = true } = {}) {
-  const baseline = { mode: insideGit(project) ? "git" : "files", commit: null };
-  const root = measurementRoot(project, baseline);
-  if (baseline.mode === "git") {
-    const head = spawnSync("git", ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { cwd: root, encoding: "utf8", windowsHide: true, timeout: 5000 });
-    baseline.commit = head.status === 0 ? head.stdout.trim() : git(root, ["hash-object", "-w", "-t", "tree", "--stdin"], { input: "" }).trim();
-  }
-  baseline.files = hashes(root, baseline.mode === "git" ? differsFrom(root, baseline.commit) : plainFiles(root));
-  if (keepText) keepStartingText(project, root, baseline.files);
+  const mode = insideGit(project) ? "git" : "files";
+  const root = measurementRoot(project, { mode });
+  const baseline = mode === "git" ? repositoryBaseline(root) : { mode, commit: null, files: hashes(root, plainFiles(root)) };
+  if (keepText) keepStartingText(project, root, baseline);
   return baseline;
+}
+function repositoryBaseline(root) {
+  const commit = headCommit(root);
+  const files = hashes(root, differsFrom(root, commit));
+  // A submodule that already held edits needs its own starting point.
+  const repositories = {};
+  for (const [file, hash] of Object.entries(files)) if (hash?.startsWith("commit:")) repositories[file] = repositoryBaseline(path.join(root, file));
+  return { mode: "git", commit, files, repositories };
+}
+// Where a submodule or nested repository stood at the start.
+function nestedStart(root, baseline, name) {
+  if (baseline.repositories?.[name]) return { commit: baseline.repositories[name].commit, baseline: baseline.repositories[name] };
+  const linked = /^160000 commit ([a-f0-9]+)\t/.exec(git(root, ["--literal-pathspecs", "ls-tree", "-z", baseline.commit, "--", name.replace(/\/$/, "")]))?.[1] || null;
+  // A repository that is new here counts as one change; only its uncommitted files are listed.
+  return { commit: linked, baseline: { mode: "git", commit: linked || headCommit(path.join(root, name)), files: {} } };
+}
+function measure(root, baseline, prefix = "") {
+  const now = baseline.mode === "git" ? differsFrom(root, baseline.commit) : plainFiles(root);
+  const files = [];
+  const repositories = [{ prefix, root, baseline }];
+  for (const file of [...new Set([...now, ...Object.keys(baseline.files)])].sort()) {
+    const current = fileHash(root, file);
+    if (current?.startsWith("commit:")) {
+      const start = nestedStart(root, baseline, file);
+      const inside = prefix + file.replace(/\/$/, "") + "/";
+      if (current !== "commit:" + start.commit) files.push({ file: prefix + file, state: "present", hash: current });
+      let nested;
+      try { nested = measure(path.join(root, file), start.baseline, inside); }
+      catch {
+        // The starting commit is gone or too far away. The new commit is listed above;
+        // edits that are not committed yet still have to be measured.
+        nested = measure(path.join(root, file), { mode: "git", commit: current.slice(7), files: {} }, inside);
+      }
+      files.push(...nested.files);
+      repositories.push(...nested.repositories);
+      continue;
+    }
+    // A file listed at the start counts only if it differs from its starting content.
+    if (Object.hasOwn(baseline.files, file) && baseline.files[file] === current) continue;
+    files.push({ file: prefix + file, state: current === null ? "deleted" : "present", hash: current });
+  }
+  if (files.length > MAX_FILES) throw new Error("Task changes exceed " + MAX_FILES + " files; cannot measure them safely.");
+  return { files, repositories };
+}
+// The repository that holds a file, with the file's name inside it.
+function locate(changes, file) {
+  const home = changes.repositories.filter(item => file.startsWith(item.prefix) && file !== item.prefix).sort((a, b) => b.prefix.length - a.prefix.length)[0];
+  return { ...home, name: file.slice(home.prefix.length) };
 }
 
 export function measureChanges(project, baseline) {
   if (!baseline || !["git", "files"].includes(baseline.mode)) throw new Error("This task has no starting snapshot, so its changes cannot be measured.");
-  const root = measurementRoot(project, baseline);
-  const now = baseline.mode === "git" ? differsFrom(root, baseline.commit) : plainFiles(root);
-  const candidates = [...new Set([...now, ...Object.keys(baseline.files)])].sort();
-  const changes = [];
-  for (const file of candidates) {
-    const current = fileHash(root, file);
-    // A file listed at the start counts only if it differs from its starting content.
-    if (Object.hasOwn(baseline.files, file) && baseline.files[file] === current) continue;
-    changes.push({ file, state: current === null ? "deleted" : "present", hash: current });
-  }
+  const { files: changes, repositories } = measure(measurementRoot(project, baseline), baseline);
   // Planning produces documents, which do not make their writer an implementer.
   const code = changes.filter(change => !/\.(md|txt|rst|adoc)$/i.test(change.file));
-  return { files: changes, digest: sha(JSON.stringify(changes)), code_digest: sha(JSON.stringify(code)) };
+  return { files: changes, repositories, digest: sha(JSON.stringify(changes)), code_digest: sha(JSON.stringify(code)) };
 }
 
 export const deletionMarker = file => `deleted file: ${file}`;
 export const changeMarker = file => `changed file: ${file}`;
 // What a file held at the start: its text, null if it did not exist, or undefined if unknown.
-export function startingText(project, baseline, file) {
-  if (Object.hasOwn(baseline.files, file)) {
-    const hash = baseline.files[file];
+function startingText(project, changes, file) {
+  const { root, baseline, name } = locate(changes, file);
+  if (Object.hasOwn(baseline.files, name)) {
+    const hash = baseline.files[name];
     if (hash === null) return null;
-    return readText(snapshotFile(project, hash)) ?? undefined;
+    try { return zlib.gunzipSync(fs.readFileSync(snapshotFile(project, hash))).toString("utf8"); }
+    catch (error) { if (error.code === "ENOENT") return undefined; throw error; }
   }
   if (baseline.mode !== "git") return null;
-  const root = measurementRoot(project, baseline);
-  if (spawnSync("git", ["cat-file", "-e", `${baseline.commit}:${file}`], { cwd: root, windowsHide: true, timeout: 20000 }).status !== 0) return null;
-  const result = spawnSync("git", ["cat-file", "blob", `${baseline.commit}:${file}`], { cwd: root, encoding: "utf8", windowsHide: true, timeout: 20000, maxBuffer: 32 * 1024 * 1024 });
-  return result.error || result.status !== 0 || result.stdout.includes("\0") ? undefined : result.stdout;
+  if (run(root, ["cat-file", "-e", `${baseline.commit}:${name}`]).status !== 0) return null;
+  const result = run(root, ["cat-file", "blob", `${baseline.commit}:${name}`]);
+  if (result.error || result.status !== 0) return undefined;
+  return result.stdout.includes("\0") ? "" : result.stdout;
 }
 const squash = value => value.replace(/\s+/g, " ").trim();
 // Check one piece of evidence against the files themselves. `fresh` means the
@@ -168,19 +222,20 @@ export function inspectEvidence(project, baseline, changes, entry) {
   let after = null;
   try {
     const actual = fs.realpathSync(path.join(root, file));
-    if (actual.startsWith(root + path.sep)) after = readText(actual, 8 * 1024 * 1024);
+    if (actual.startsWith(root + path.sep)) after = readText(actual);
   } catch { /* deleted or missing */ }
-  const before = change ? startingText(project, baseline, file) : undefined;
+  const before = change ? startingText(project, changes, file) : undefined;
   if (change?.state === "deleted" && quote === squash(deletionMarker(file))) return { file, fresh: true };
   // Images, empty files, permission changes and withheld files have no new text to quote.
   const unquotable = after === null || !squash(after) || secretFile(file) || (typeof before === "string" && squash(before) === squash(after));
   if (change?.state === "present" && unquotable && quote === squash(changeMarker(file))) return { file, fresh: true };
+  // Without the earlier text, nobody can tell a new line from an old one.
   // A short quote says little on its own, so it must be the whole file.
   const holds = value => typeof value === "string" && (quote.length >= 8 ? squash(value).includes(quote) : squash(value) === quote);
   const now = holds(after);
   const then = holds(before);
   if (!quote || (!now && !then)) return null;
-  return { file, fresh: Boolean(change) && (typeof before === "string" ? now !== then : now) };
+  return { file, fresh: Boolean(change) && before !== undefined && now !== then };
 }
 
 function lineDiff(before, after) {
@@ -209,55 +264,77 @@ function lineDiff(before, after) {
   return [...lines, ...a.slice(a.length - tail, a.length - tail + 3).map(line => " " + line)].join("\n");
 }
 export function readPatch(project, baseline, changes, limit = 160000) {
-  const root = measurementRoot(project, baseline);
+  const top = measurementRoot(project, baseline);
   const parts = [];
-  const committed = [];
-  const original = baseline.mode === "git" ? new Set(git(root, ["ls-tree", "-r", "-z", "--name-only", baseline.commit]).split("\0")) : new Set();
+  const committed = new Map();
   let size = 0;
-  for (const { file, state } of changes.files) {
-    if (secretFile(file)) parts.push(`${state === "deleted" ? deletionMarker(file) : changeMarker(file)} (content withheld: it may hold secrets)\n`);
-    else if (state === "deleted") { parts.push(deletionMarker(file) + "\n"); if (!Object.hasOwn(baseline.files, file)) committed.push(file); }
-    else if (!Object.hasOwn(baseline.files, file)) {
-      if (original.has(file)) committed.push(file);
-      else parts.push(wholeFile(root, file, "new file"));
+  let truncated = false;
+  // The only way into the patch, so whatever does not fit is always reported.
+  const add = part => {
+    const room = limit - size - (parts.length ? 1 : 0);
+    if (part.length > room) truncated = true;
+    if (room <= 0) return;
+    parts.push(part.slice(0, room));
+    size = limit - room + parts.at(-1).length;
+  };
+  const original = new Map(changes.repositories.map(({ prefix, root, baseline: start }) => [prefix,
+    new Set(start.mode === "git" ? git(root, ["ls-tree", "-r", "-z", "--name-only", start.commit]).split("\0") : [])]));
+  for (const { file, state, hash } of changes.files) {
+    if (truncated) break;
+    const { prefix, baseline: start, name } = locate(changes, file);
+    const later = () => committed.set(prefix, [...(committed.get(prefix) || []), name]);
+    if (secretFile(file)) add(`${state === "deleted" ? deletionMarker(file) : changeMarker(file)} (content withheld: it may hold secrets)\n`);
+    else if (state === "deleted") { add(deletionMarker(file) + "\n"); if (!Object.hasOwn(start.files, name)) later(); }
+    else if (!Object.hasOwn(start.files, name)) {
+      if (original.get(prefix).has(name)) later();
+      else if (hash.startsWith("commit:")) add(`${changeMarker(file)} (a separate Git repository, new here, at commit ${hash.slice(7)}; read its files)\n`);
+      else add(wholeFile(top, file, "new file"));
     } else {
-      const before = startingText(project, baseline, file);
-      const after = readText(path.join(root, file), 8 * 1024 * 1024);
-      if (typeof before === "string" && after !== null) parts.push(`${changeMarker(file)}\n${lineDiff(before, after)}\n`);
-      else parts.push(wholeFile(root, file, before === null ? "new file" : "changed file, shown in full because its earlier text was not recorded"));
+      const before = startingText(project, changes, file);
+      const after = readText(path.join(top, file));
+      if (typeof before === "string" && after !== null) add(`${changeMarker(file)}\n${lineDiff(before, after)}\n`);
+      else add(wholeFile(top, file, before === null ? "new file" : "changed file, shown in full because its earlier text was not recorded"));
     }
-    if (parts.length) size += parts.at(-1).length;
-    if (size > limit) break;
   }
-  // Bounded path lists keep Windows command lines within their limit.
-  for (let i = 0; i < committed.length && size <= limit; i += 50) {
-    parts.push(git(root, ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", baseline.commit, "--",
-      ...committed.slice(i, i + 50).map(file => ":(literal)" + file)]));
-    size += parts.at(-1).length;
+  for (const [prefix, names] of committed) {
+    const { root, baseline: start } = changes.repositories.find(item => item.prefix === prefix);
+    // Bounded path lists keep Windows command lines within their limit.
+    for (let i = 0; i < names.length && !truncated; i += 50) {
+      add(git(root, ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--src-prefix=a/" + prefix, "--dst-prefix=b/" + prefix, start.commit, "--",
+        ...names.slice(i, i + 50).map(name => ":(literal)" + name)]));
+    }
   }
-  const patch = parts.join("\n");
-  return patch.length > limit ? { text: patch.slice(0, limit), truncated: true } : { text: patch, truncated: false };
+  return { text: parts.join("\n"), truncated };
 }
 function wholeFile(root, file, label) {
-  const text = readText(path.join(root, file), 8 * 1024 * 1024);
+  const text = readText(path.join(root, file));
   if (text === null) return `${changeMarker(file)} (not a text file)\n`;
   return `${label}: ${file}\n` + text.replace(/\n$/, "").split(/\r?\n/).map(line => "+" + line).join("\n") + "\n";
 }
 
+// The package manager a check started, or null for any other command.
+export function packageManager(check) {
+  const command = String(check.command || "").replace(/\.cmd$/i, "").toLowerCase();
+  return ["npm", "pnpm", "yarn", "bun"].includes(command) ? command : null;
+}
 // The package script a check really ran, whatever ID it was registered under.
 // Extra arguments can change what a script does, so those forms are not recognized.
 export function executedScript(check) {
-  const command = String(check.command || "").replace(/\.cmd$/i, "");
-  if (!["npm", "pnpm", "yarn", "bun"].includes(command) || !Array.isArray(check.args)) return null;
-  const args = check.args.filter(value => !["--silent", "-s"].includes(value));
-  if (["run", "run-script"].includes(args[0])) {
-    const rest = args[1] === "--" ? args.slice(2) : args.slice(1);
-    return rest.length === 1 && !rest[0].startsWith("-") ? rest[0] : null;
-  }
+  const manager = packageManager(check);
+  if (!manager || !Array.isArray(check.args)) return null;
+  // Everything after "--" is an argument for the script, never an option of npm. The
+  // other managers also pass on what follows the script name.
+  const end = check.args.indexOf("--");
+  const quiet = value => value === "--silent" || value === "-s";
+  const options = end < 0 ? check.args : check.args.slice(0, end);
+  const first = options.findIndex(value => !quiet(value));
+  const args = manager === "npm" ? [...options.filter(value => !quiet(value)), ...(end < 0 ? [] : check.args.slice(end + 1))]
+    : first < 0 ? [] : check.args.slice(first);
+  if (["run", "run-script"].includes(args[0])) return args.length === 2 && !args[1].startsWith("-") ? args[1] : null;
   // "bun test" is Bun's own runner, not the package script.
-  return args.length === 1 && command !== "bun" && (args[0] === "test" || (command === "npm" && args[0] === "t")) ? "test" : null;
+  return args.length === 1 && manager !== "bun" && (args[0] === "test" || (args[0] === "t" && manager !== "yarn")) ? "test" : null;
 }
-export const describeExecution = check => executedScript(check) ? "npm run " + executedScript(check) : [check.command, ...(check.args || [])].join(" ").slice(0, 500);
+export const describeExecution = check => executedScript(check) ? `${packageManager(check)} run ${executedScript(check)}` : [check.command, ...(check.args || [])].join(" ").slice(0, 500);
 // npm init's placeholder is not a test suite and always fails.
 export function realTestScripts(scripts) {
   return Object.keys(scripts).filter(name => /^test([:_-].*)?$/.test(name) && !/no test specified/i.test(String(scripts[name])));
@@ -267,7 +344,8 @@ export function realTestScripts(scripts) {
 // really ran. Only a passing run of that same command can remove it.
 export function recordOutcome(quality, record, neverStarted) {
   quality.open_checks ??= {};
-  const key = executedScript(record) ? "script:" + executedScript(record) : "command:" + JSON.stringify([record.command, record.args]);
+  // Another package manager can run the same script differently, so it is another command.
+  const key = executedScript(record) ? `script:${packageManager(record)}:${executedScript(record)}` : "command:" + JSON.stringify([record.command, record.args]);
   if (record.status === "PASS") delete quality.open_checks[key];
   // A missing tool must not hide a failure that the same command already reported.
   else if (!neverStarted || !quality.open_checks[key]) {
@@ -326,11 +404,15 @@ export function validationReasons(job, changes, digest) {
   }
   return [];
 }
+// Failures a reviewer has to judge because running the command again cannot clear them.
+export const unrunnableChecks = quality => Object.entries(quality?.open_checks || {}).filter(([, check]) => check.never_started).map(([key]) => key).sort();
 // Everything a reviewer was asked to judge. The revision only ever grows, so an
 // old approval can never match again.
 export function contractDigest(job) {
   return sha(JSON.stringify([job.request || null, job.title, (job.quality?.requirements || []).map(r => [r.id, r.description, r.acceptance]),
-    Number(job.handoff_revision || 0), (job.open_items || []).map(item => item.id)]));
+    Number(job.handoff_revision || 0), (job.open_items || []).map(item => item.id),
+    // An open failure that can still pass blocks completion by itself; the others count only if the reviewer saw them.
+    Object.entries(job.quality?.open_checks || {}).map(([key, check]) => [key, check.status, check.error || null]).sort((a, b) => a[0] < b[0] ? -1 : 1)]));
 }
 export function reportOpenItems(job) {
   // PR reviewers already have to answer every earlier observation, so use that path.

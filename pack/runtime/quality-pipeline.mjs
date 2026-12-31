@@ -9,9 +9,9 @@ import { captureReviewSnapshot, reviewContextDigest, validateReviewArtifact,
   readSpecificationFile as relativeSafeFile, specificationDigest as specDigest } from "./review-contract.mjs";
 import { resolveCheckCommand } from "./check-command.mjs";
 import { assertSpecKitArtifactsCurrent } from "./speckit-artifacts.mjs";
-import { captureBaseline, contractDigest, executedScript, executionReasons, measureChanges, openChecks, proofReasons, recordOutcome,
-  reportOpenItems, resolveNamedFile, validationReasons } from "./proof-of-done.mjs";
-import { sameAgent, validAgent } from "./task-ownership.mjs";
+import { captureBaseline, contractDigest, describeExecution, executedScript, executionReasons, measureChanges, openChecks, proofReasons, recordOutcome,
+  reportOpenItems, resolveNamedFile, unrunnableChecks, validationReasons } from "./proof-of-done.mjs";
+import { recordImplementationAuthor, sameAgent, validAgent } from "./task-ownership.mjs";
 import { requirementsForStep, validateWork } from "./work-validator.mjs";
 
 // Runtime and deployment inputs, not just conventional JS/TS suffixes.
@@ -223,7 +223,7 @@ function packageScripts(project) {
 function lastChecks(quality) {
   const map = new Map();
   // A registered ID may reuse another script's name, so key on what actually ran.
-  for (const record of quality.checks) if (!record.superseded) map.set(record.script + "\0" + (executedScript(record) ?? ""), record);
+  for (const record of quality.checks) if (!record.superseded) map.set(record.script + "\0" + (executedScript(record) ? describeExecution(record) : ""), record);
   return [...map.values()];
 }
 
@@ -282,7 +282,10 @@ function reviewOnlyEdits(job, project) {
   try {
     const files = measureChanges(project, job.proof.baseline).files.map(change => change.file);
     return files.length ? [`Files changed during this review-only task: ${files.slice(0, 5).join(", ")}. If this task changed them, start an implementation task. If someone else did, review the current code in a new review-only task.`] : [];
-  } catch { return []; }
+  } catch (error) {
+    // It could be measured at the start, so something has changed since then.
+    return [`This review-only task cannot be compared with its starting snapshot, so nothing shows that it stayed read-only: ${error.message} Remove what this task added, or finish the review in a new review-only task.`];
+  }
 }
 
 export function evaluateQuality(job, project) {
@@ -350,7 +353,7 @@ export function evaluateQuality(job, project) {
     if (result.needsValidator || (changes?.files.length && quality.open_failure)) reasons.push(...validationReasons(job, changes, digest));
   }
   if (prBound && job.proof?.required) {
-    for (const check of openChecks(quality, scripts).blocking) reasons.push(`Check '${executedScript(check) || check.command}' last ended ${check.status} and has not passed since.`);
+    for (const check of openChecks(quality, scripts).blocking) reasons.push(`Check '${describeExecution(check)}' last ended ${check.status} and has not passed since.`);
   }
   if (formal || prBound) {
     const relevant = Object.keys(scripts).filter((s) => /^(test([:_-].*)?|build|lint|typecheck|type-check)$/.test(s));
@@ -658,11 +661,11 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     const commandArgs = npmScript ? ["run", "--", npmScript] : definition.args;
     let child;
     try {
-      // "npm test" registered as a command is the same thing as --script test. Windows
-      // can start npm only through its shell, which is safe for a validated script name.
-      const sameScript = npmScript || (/^npm(\.cmd)?$/i.test(commandName) ? executedScript({ command: commandName, args: commandArgs }) : null);
-      const viaNpm = sameScript && /^[a-zA-Z0-9_:-]{1,80}$/.test(sameScript) && Object.hasOwn(packageScripts(project), sameScript);
-      const launch = viaNpm ? { command: process.platform === "win32" ? "npm.cmd" : "npm", args: ["run", "--", sameScript], shell: process.platform === "win32" }
+      // npm always runs with exactly the recorded arguments. Windows can start it only
+      // through a shell, which is safe for arguments without any special character.
+      const windows = process.platform === "win32";
+      const viaNpm = /^npm(\.cmd)?$/i.test(commandName) && (!windows || commandArgs.every(value => /^[a-zA-Z0-9_:.\/=@+-]+$/.test(value)));
+      const launch = viaNpm ? { command: windows ? "npm.cmd" : "npm", args: commandArgs, shell: windows }
         : resolveCheckCommand(commandName, commandArgs, { cwd: project });
       child = spawnSync(launch.command, launch.args, {
         cwd: project, windowsHide: true, shell: launch.shell,
@@ -780,13 +783,17 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     const baseline = job.step_baseline || job.proof.baseline;
     const claimed = allArgs(args, "--file").map(file => file.replace(/\\/g, "/").replace(/^\.\//, ""));
     const record = { id: crypto.randomUUID(), from, to, step: step || null, at: now() };
-    let nextBaseline = null;
+    // Taken before the last comparison, so an edit made after it can never count as verified.
+    let nextBaseline;
+    let passedOn;
+    const freeze = () => { nextBaseline = captureBaseline(project); passedOn = measureChanges(project, job.proof.baseline); };
     // The result belongs to this owner, this step and this position in the task's history.
     const lease = value => JSON.stringify([value.created_at, value.implementation?.last_author || value.current_agent, value.current_agent,
-      Number(value.handoff_seq || 0), Number(value.handoff_revision || 0), value.step_baseline || null]);
+      Number(value.handoff_seq || 0), Number(value.handoff_revision || 0), value.step_baseline || null, unrunnableChecks(value.quality)]);
     const owned = lease(job);
     if (unfinished) {
       // Honest, unfinished work may move on, but it travels with a clear label.
+      freeze();
       const reasons = transferReasons(job, project, true);
       Object.assign(record, { status: reasons.length ? "REJECTED" : "UNFINISHED", missing: unfinished, reasons, files: measureChanges(project, baseline).files.map(change => change.file) });
     } else {
@@ -797,12 +804,12 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
         ...claimed.filter(file => !early.changes || !changed.has(resolveNamedFile(project, baseline, early.changes, file))).map(file => `${from} says it changed ${file}, but that file did not change in this step.`)])];
       const result = reasons.length ? { status: "FAIL", kind: "measured", provider: null, reasons, summary: "Rejected by measurement." }
         : validateWork({ job, project, changes: early.changes, checks: early, provider: arg(args, "--provider") || "auto", timeout: minutes * 60000, baseline, requirements: requirementsForStep(step, from) });
+      if (result.status === "PASS") freeze();
       if (early.changes && (sourceDigest(project) !== digest || measureChanges(project, baseline).digest !== early.changes.digest)) {
         Object.assign(result, { status: "BLOCKED", reasons: ["The code changed while the handoff was being verified. Run it again."] });
       }
       Object.assign(record, { status: result.status === "PASS" ? "VERIFIED" : "REJECTED", verdict: result.status, reasons: result.reasons, summary: result.summary,
         kind: result.kind, provider: result.provider, run_id: result.run_id || null, files: [...changed] });
-      if (record.status === "VERIFIED") nextBaseline = captureBaseline(project);
     }
     for (let attempt = 0; ; attempt += 1) {
       const latest = getJob(project, args, loadJob);
@@ -810,14 +817,16 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       if (lease(latest) !== owned) throw new Error(`The task moved on while ${from}'s handoff was being verified, so this result was discarded. Current owner: ${latest.current_agent}.`);
       if (record.status !== "REJECTED") {
         const late = transferReasons(latest, project, Boolean(unfinished));
-        if (late.length) { Object.assign(record, { status: "REJECTED", verdict: "FAIL", reasons: late }); nextBaseline = null; }
+        if (late.length) { Object.assign(record, { status: "REJECTED", verdict: "FAIL", reasons: late }); }
       }
       latest.handoff_seq = Number(latest.handoff_seq || 0) + 1;
       latest.handoffs = [...(latest.handoffs || []), record].slice(-50);
       // A finished review cannot cover work that has just been passed on.
       if (record.status !== "REJECTED") {
         latest.handoff_revision = Number(latest.handoff_revision || 0) + 1;
-        const { digest: task, code_digest: code } = measureChanges(project, latest.proof.baseline);
+        const { digest: task, code_digest: code } = passedOn;
+        // Whoever hands work over built it, in whatever phase that happened.
+        if (!latest.implementation.last_author) recordImplementationAuthor(latest, from);
         latest.transfer = { id: record.id, from, to, status: record.status, task_digest: task, at: record.at };
         Object.assign(latest, { holder_digest: task, holder_code_digest: code });
         if (unfinished) latest.open_items = [...(latest.open_items || []), { id: record.id, from, missing: unfinished, at: record.at }];
@@ -829,7 +838,8 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
       if (record.status !== "REJECTED") {
         latest.current_agent = to;
         latest.metrics.handoffs += 1;
-        if (nextBaseline) latest.step_baseline = nextBaseline;
+        // The next step starts here, finished or not. Open items keep what is missing.
+        latest.step_baseline = nextBaseline;
         latest.next_action = unfinished ? `${from} did NOT finish. Still missing: ${unfinished}` : `Continue after the verified step: ${step}`;
       } else latest.next_action = `${from} must fix the rejected step: ${record.reasons.join(" ")}`.slice(0, 2000);
       try { writeJob(project, latest); break; }
