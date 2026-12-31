@@ -39,6 +39,31 @@ permissions:
   contents: read
 
 jobs:
+  # Its own job: every case starts several processes, which is slow on Windows.
+  proof-of-done:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Proof of done smoke
+        run: node tests/proof-of-done-smoke.mjs
+
   node-runtime:
     strategy:
       fail-fast: false
@@ -102,9 +127,6 @@ jobs:
       - name: Test requirements, metrics, and crash-safe locks on each OS
         shell: bash
         run: node tests/quality-pipeline-smoke.mjs
-
-      - name: Proof of done smoke
-        run: node tests/proof-of-done-smoke.mjs
 
       - name: Test scoped changes and PR readiness on each OS
         shell: bash

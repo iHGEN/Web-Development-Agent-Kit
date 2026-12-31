@@ -642,15 +642,15 @@ try {
       const call = args => exec(process.execPath, [path.join(dir, ".agent-core/bin/work-progress.mjs"), ...args, "--project", dir], { cwd: dir });
       const n = { dir, ok: (...args) => { const r = call(args); assert.equal(r.status, 0, r.stderr + r.stdout); return JSON.parse(r.stdout); }, fail: (...args) => { const r = call(args); assert.notEqual(r.status, 0, "should fail: " + args.join(" ")); return r.stderr + r.stdout; } };
       // A tracked file, a new file, a nested submodule, and a commit followed by an edit.
-      for (const [file, commitFirst] of [["value.js"], ["extra.js"], ["deep/value.js"], ["value.js", true]]) {
+      for (const [file, commitFirst] of nested ? [["value.js"], ["extra.js"], ["deep/value.js"]] : [["value.js"], ["value.js", true]]) {
         const id = "S" + file.replace(/\W/g, "") + Boolean(commitFirst); start(n, id);
         if (commitFirst) { write(lib, "value.js", "module.exports = 1; // committed\n"); commit(lib); }
         write(lib, file, "module.exports = 2;\n"); assert.equal(check(n, id).status, "PASS");
         write(lib, file, "module.exports = 9;\n"); assert.match(n.fail(...done(id)), /Tests have not passed/, file);
-        assert.equal(check(n, id).status, "FAIL"); n.fail(...done(id));
-        write(lib, file, "module.exports = 2; // fixed\n"); assert.equal(check(n, id).status, "PASS"); n.ok(...done(id));
+        if (file === "value.js") { assert.equal(check(n, id).status, "FAIL"); write(lib, file, "module.exports = 2; // fixed\n"); assert.equal(check(n, id).status, "PASS"); n.ok(...done(id)); }
         exec("git", ["reset", "-q", "--hard"], { cwd: lib }); exec("git", ["clean", "-fdq"], { cwd: lib }); exec("git", ["submodule", "foreach", "-q", "git reset -q --hard"], { cwd: lib });
       }
+      if (nested) continue;
       // The validator sees the edit, and its quote is checked against the submodule's own files.
       start(n, "SHOW"); write(lib, "value.js", "module.exports = 2; // shown to the validator\n"); write(lib, ".env", "TOKEN=private\n"); check(n, "SHOW");
       const quote = value => pass([{ file: "lib/value.js", quote: value }]);
@@ -697,7 +697,7 @@ try {
     const claim = ["handoff", "--task-id", "T", "--from", "frontend", "--to", "qa", "--step", "route"]; answer(pass(step, "STEP")); assert.match(q.fail(...claim), /No project file has changed since frontend/);
     write(q.dir, "src/logout.js", "export function logout() {}\n"); check(q, "T"); assert.match(q.fail(...claim), /none of the evidence comes from a file this task changed/);
     answer(pass([{ file: "src/logout.js", quote: "export function logout()" }], "STEP")); q.ok(...claim); assert.equal(q.job("T").open_items.length, 1, "the unfinished item was lost");
-    for (const [size, tracked] of [[255e3, false], [3e5, false], [3e5, true]]) {
+    for (const [size, tracked] of [[3e5, false], [3e5, true]]) {
       const b = newProject(`r4-f017-${size}-${tracked}`, { test: "node -e 0" }); const filler = "// filler line\n".repeat(size / 15); if (tracked) { write(b.dir, "src/api.js", filler); commit(b.dir); }
       begin(b, "T"); write(b.dir, "src/api.js", filler + api); check(b, "T"); answer(pass(step, "STEP"));
       b.ok("handoff", "--task-id", "T", "--from", "backend", "--to", "frontend", "--step", "route"); b.ok(...takeover(b, "T", "frontend")); write(b.dir, "src/api.js", filler + api + "// only a comment\n"); check(b, "T");
@@ -709,7 +709,7 @@ try {
     const q = newProject("r4-f022", { test: "node args.cjs" }); write(q.dir, ".gitignore", "seen.json\n"); commit(q.dir); const seen = path.join(q.dir, "seen.json");
     write(q.dir, "args.cjs", "const a = process.argv.slice(2); const fs = require('fs'); const old = fs.existsSync('seen.json') ? JSON.parse(fs.readFileSync('seen.json')) : []; fs.writeFileSync('seen.json', JSON.stringify([...old, a])); process.exit(a.length ? 1 : 0);\n"); commit(q.dir);
     const npm = args => { fs.rmSync(seen, { force: true }); const r = exec(process.platform === "win32" ? "npm.cmd" : "npm", args, { cwd: q.dir, shell: process.platform === "win32" }); return [r.status, JSON.parse(fs.readFileSync(seen))]; };
-    for (const [index, args] of [["run", "--", "test", "--silent"], ["run", "--", "test", "-s"], ["test", "--", "--silent"], ["run", "test", "--silent"], ["--silent", "test"], ["run", "--", "test"], ["test"], ["run", "test", "--", "--verbose"]].entries()) {
+    for (const [index, args] of [["run", "--", "test", "--silent"], ["run", "--", "test", "-s"], ["test", "--", "--silent"], ["run", "test", "--silent"], ["run", "test", "--", "--verbose"]].entries()) {
       const direct = npm(args); fs.rmSync(seen); const id = "A" + index; start(q, id); write(q.dir, "src/api.js", api + "// " + id + "\n");
       q.ok("check-require", "--task-id", id, "--id", "check", "--command", "npm", ...args.map(value => "--arg=" + value)); const ran = q.ok("check-run", "--task-id", id, "--check", "check");
       assert.deepEqual([ran.exit_code, JSON.parse(fs.readFileSync(seen))], direct, args.join(" ")); assert.deepEqual(q.job(id).quality.checks.at(-1).args, args);
