@@ -257,9 +257,9 @@ const claudeEnv = {
   WEB_KIT_PROJECT_ROOT: project,
   WEB_KIT_SUPERVISOR_ID: "claude-bridge-progress-smoke",
 };
-function claudeStatus(inputTokens, outputTokens, usedPercentage) {
-  const payload = {
-    session_id: "claude-bridge-session",
+function claudePayload(inputTokens, outputTokens, usedPercentage, session = "claude-bridge-session") {
+  return JSON.stringify({
+    session_id: session,
     model: { id: "claude-smoke" },
     context_window: {
       used_percentage: usedPercentage,
@@ -267,8 +267,11 @@ function claudeStatus(inputTokens, outputTokens, usedPercentage) {
       total_input_tokens: inputTokens,
       total_output_tokens: outputTokens,
     },
-  };
-  run(process.execPath, [bridge, "claude-statusline"], { cwd: project, env: claudeEnv, input: JSON.stringify(payload) });
+  });
+}
+function claudeStatus(inputTokens, outputTokens, usedPercentage) {
+  run(process.execPath, [bridge, "claude-statusline"], { cwd: project, env: claudeEnv,
+    input: claudePayload(inputTokens, outputTokens, usedPercentage) });
 }
 
 claudeStatus(1000, 100, 5);
@@ -658,6 +661,33 @@ for (const afterGap of [false, true]) {
   expectTokens(testingJobFile, 20, 2);
 }
 
+// Interrupt two different owners after acquiring the same installed bridge
+// lock. Both following turns must recover without discarding earlier tombstones.
+const interruptLock = path.join(delayedHookDir, "interrupt-lock.cjs");
+const turnLock = path.join(guardedState, "turns", usageEnv.WEB_KIT_SUPERVISOR_ID + ".json.lock");
+fs.writeFileSync(interruptLock, `
+  const fs = require("node:fs");
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    rename(from, to);
+    if (to === process.env.TURN_LOCK) process.exit(83);
+  };
+`);
+const recoverySession = randomUUID();
+startTesting("TESTING", "--force");
+usageTurn("baseline", 100, 10, recoverySession);
+for (const i of [1, 2]) {
+  const interrupted = spawnSync(process.execPath, ["--require", interruptLock, bridge, "codex-notify",
+    completedTurn(recoverySession, "interrupted-" + i)], { cwd: project, env: { ...usageEnv, TURN_LOCK: turnLock } });
+  const owner = readJson(path.join(turnLock, "owner.json"));
+  assert(interrupted.status === 83 && owner.pid === interrupted.pid, "callback did not stop while holding the turn lock");
+  usageTurn("recovery-" + i, 100 + 10 * i, 10 + i, recoverySession);
+  assert(!fs.existsSync(turnLock), "recovery left the turn lock held");
+  assert(readJson(path.join(turnLock + ".dead." + owner.id, "owner.json")).id === owner.id,
+    "recovery must leave a unique tombstone for this dead owner");
+  expectTokens(testingJobFile, i * 10, i);
+}
+
 // Pause inside the first post-hook usage write. Let the second process either
 // reach the lock wait or finish completely before unblocking the first one.
 const overlapSession = randomUUID();
@@ -671,33 +701,64 @@ fs.writeFileSync(pauseCycle, `
     const deadline = Date.now() + 10000;
     const wait = new Int32Array(new SharedArrayBuffer(4));
     while (!fs.existsSync(__filename + ".waiting") && Date.now() < deadline) Atomics.wait(wait, 0, 0, 10);
-  } else if (process.argv[2] === "codex-notify" && !process.env.BRIDGE_FIRST) {
+  } else if (["codex-notify", "claude-statusline"].includes(process.argv[2]) && !process.env.BRIDGE_FIRST) {
     const wait = Atomics.wait;
     Atomics.wait = (...args) => { notify(); return wait(...args); };
     process.once("exit", notify);
   }
 `);
+async function overlapWrites(env, args, input, second) {
+  for (const flag of [writing, waiting]) fs.rmSync(flag, { force: true });
+  const overlapEnv = { ...env, NODE_OPTIONS: '--require="' + pauseCycle.replaceAll("\\", "/") + '"' };
+  const firstWrite = spawn(process.execPath, [bridge, ...args],
+    { cwd: project, env: { ...overlapEnv, BRIDGE_FIRST: "1" }, timeout: 20000 });
+  const firstExit = new Promise(resolve => firstWrite.once("close", resolve));
+  firstWrite.stdin.end(input);
+  try {
+    const deadline = Date.now() + 10000;
+    while (!fs.existsSync(writing) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert(fs.existsSync(writing), "first provider write did not reach cycle");
+    second(overlapEnv);
+  } finally {
+    fs.writeFileSync(waiting, "");
+    assert(await firstExit === 0, "first provider callback failed");
+  }
+}
 startTesting("TESTING", "--force");
 usageTurn("start", 100, 10, overlapSession);
 writeUsageSample(overlapSession, 110, 11);
-const overlapEnv = { ...usageEnv, NODE_OPTIONS: '--require="' + pauseCycle.replaceAll("\\", "/") + '"',
+const overlapEnv = { ...usageEnv,
   WEB_KIT_ORIGINAL_CODEX_NOTIFY_B64: Buffer.from(JSON.stringify([process.execPath, "-e", ""])).toString("base64") };
-const firstWrite = spawn(process.execPath, [bridge, "codex-notify", completedTurn(overlapSession, "first")],
-  { cwd: project, env: { ...overlapEnv, BRIDGE_FIRST: "1" }, timeout: 20000 });
-const firstExit = new Promise(resolve => firstWrite.once("close", resolve));
-try {
-  const deadline = Date.now() + 10000;
-  while (!fs.existsSync(writing) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
-  assert(fs.existsSync(writing), "first provider write did not reach cycle");
+await overlapWrites(overlapEnv, ["codex-notify", completedTurn(overlapSession, "first")], undefined, env => {
   writeUsageSample(overlapSession, 120, 12);
-  run(process.execPath, [bridge, "codex-notify", completedTurn(overlapSession, "second")], { cwd: project, env: overlapEnv });
-} finally {
-  fs.writeFileSync(waiting, "");
-  assert(await firstExit === 0, "first provider callback failed");
-}
+  run(process.execPath, [bridge, "codex-notify", completedTurn(overlapSession, "second")], { cwd: project, env });
+});
 expectTokens(testingJobFile, 20, 2);
 usageTurn("third", 130, 13, overlapSession);
 expectTokens(testingJobFile, 30, 3);
+
+// Both callback orders must keep Claude's last reliable counters. A delayed
+// lower sample must not erase the next interval or replace newer telemetry.
+for (const [first, second] of [[150, 180], [180, 150]]) {
+  const session = randomUUID();
+  const env = { ...claudeEnv, WEB_KIT_SUPERVISOR_ID: randomUUID() };
+  const payload = n => claudePayload(n, n / 10, n / 10, session);
+  const send = (n, source = env) => run(process.execPath, [bridge, "claude-statusline"],
+    { cwd: project, env: source, input: payload(n) });
+  startTesting("TESTING", "--force");
+  send(100);
+  await overlapWrites(env, ["claude-statusline"], payload(first), source => send(second, source));
+  expectTokens(testingJobFile, 80, 8);
+  assert(testing("chunk-next").action === "WORK", "overlapping Claude samples exhausted the budget");
+  const telemetry = readJson(path.join(guardedState, "telemetry", env.WEB_KIT_SUPERVISOR_ID + ".json"));
+  assert(telemetry.total_input_tokens === 180, "older Claude status replaced the newest sample");
+  const hook = `"${process.execPath}" -e "process.stdout.write(require('fs').existsSync(process.env.TURN_LOCK) ? 'locked' : 'free')"`;
+  const result = send(190, { ...env, TURN_LOCK: path.join(guardedState, "turns", env.WEB_KIT_SUPERVISOR_ID + ".json.lock"),
+    WEB_KIT_ORIGINAL_CLAUDE_STATUSLINE_B64: Buffer.from(JSON.stringify(hook)).toString("base64") });
+  assert(result.stdout === "free", "original Claude status command must run outside the turn lock");
+  expectTokens(testingJobFile, 90, 9);
+  assert(testing("chunk-next").action === "WORK", "Claude charged the interval twice");
+}
 
 // Only the unreported remainder of a manually recorded interval is automatic.
 const manualSession = randomUUID();

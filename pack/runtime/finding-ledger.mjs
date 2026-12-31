@@ -3,7 +3,7 @@
 const text = value => typeof value === "string" && Boolean(value.trim());
 const normalized = value => String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
 
-export function updateLedger(previousLedger, report, reviewKey) {
+export function updateLedger(previousLedger, report, reviewKey, observation = null) {
   if (!text(reviewKey)) throw new Error("A validated review run ID is required.");
   if (previousLedger?.review_key === reviewKey) return structuredClone(previousLedger);
 
@@ -36,7 +36,13 @@ export function updateLedger(previousLedger, report, reviewKey) {
       files: old?.files ?? [], digest: null,
     });
   }
-  return { review_key: reviewKey, entries: Array.from(entries.values()) };
+  // A later blocked review can supersede the current report. Keep only the
+  // references needed by active findings, without copying whole snapshots.
+  const items = Array.from(entries.values());
+  const active = new Set(items.filter(e => e.status === "OPEN" || e.status === "VERIFIED").map(e => e.review_key));
+  const observations = (previousLedger?.observations || []).filter(o => active.has(o.run_id));
+  if (observation && active.has(reviewKey)) observations.push({ run_id: reviewKey, ...observation });
+  return { review_key: reviewKey, entries: items, observations };
 }
 
 export function nextFinding(ledger) {

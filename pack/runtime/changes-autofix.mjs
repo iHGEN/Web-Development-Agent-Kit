@@ -706,13 +706,44 @@ function normalizeVerificationText(value, candidate) {
     .replaceAll(candidate.replaceAll("\\", "/"), "<candidate>");
 }
 
+function normalizeReporterTimings(text) {
+  // A multiline assertion can itself contain a line like "✖ reconnect (429ms)".
+  // Only strip timings in the corresponding reporter's result metadata.
+  const header = /^(?:TAP version 13|<testsuites>)$/m.exec(text)?.[0];
+  if (header === "TAP version 13") {
+    // A test can quote another TAP failure. Only the outer diagnostic's
+    // own indentation identifies the runner's duration field.
+    let indent;
+    return text.replace(/^([ \t]+)(---|\.\.\.|duration_ms: \d+(?:\.\d+)?)$/gm, (line, prefix, field) => {
+      if (!indent && field === "---") indent = prefix;
+      if (prefix !== indent) return line;
+      if (field === "...") indent = undefined;
+      return field.startsWith("duration_ms: ") ? prefix + "duration_ms:" : line;
+    }).replace(/^# duration_ms \d+(?:\.\d+)?$/gm, "# duration_ms");
+  }
+  if (header === "<testsuites>") return text
+    .replace(/^[ \t]*<test(?:case|suite)\b(?:[^"\r\n>]|"[^"\r\n]*")*>/gm, tag => tag
+      .replace(/ time="\d+(?:\.\d+)?"/, ' time=""')
+      .replace(/ timestamp="[^"]+"/, ' timestamp=""'))
+    .replace(/^([ \t]*<!-- duration_ms) \d+(?:\.\d+)? -->$/gm, "$1 -->");
+  const summary = /^ℹ duration_ms \d+(?:\.\d+)?$/m.exec(text);
+  if (!summary) return text;
+  // Spec repeats each failed test heading after the summary. Everything
+  // beneath that heading belongs to the diagnostic, including timing text.
+  const results = text.slice(0, summary.index);
+  const failures = text.slice(summary.index + summary[0].length);
+  const untimed = (_, prefix, row) => {
+    // Test names may contain "(5ms) # ...". A skip or TODO reason can
+    // itself end in "(5ms)", so keep the entire reason after the time.
+    if (/^[﹣⚠]/.test(row)) return prefix + row.replace(/ \(\d+(?:\.\d+)?ms\)(?= #|$)/, "");
+    return prefix + row.replace(/^(.*) \(\d+(?:\.\d+)?ms\)(?= #|$)/, "$1");
+  };
+  return results.replace(/^([ \t]*)([✔✖﹣⚠] .*)$/gm, untimed)
+    + "ℹ duration_ms" + failures.replace(/^(test at .*\r?\n)([✖⚠] .*)$/gm, untimed);
+}
+
 export function verificationOutputDigest(output, candidate) {
-  // Ignore elapsed time in Node's TAP metadata and spec result lines only.
-  // Keep numbers in test names, skip reasons and assertions, including "(5ms)".
-  const normalized = normalizeVerificationText(output, candidate)
-    .replace(/\x1b\[[\d;]*m/g, "")
-    .replace(/^([ \t]*---\r?\n[ \t]+duration_ms:|[#ℹ] duration_ms) \d+(?:\.\d+)?$/gm, "$1")
-    .replace(/^([ \t]*[✔✖﹣] .*?) \(\d+(?:\.\d+)?ms\)(?= #|$)/gm, "$1");
+  const normalized = normalizeReporterTimings(normalizeVerificationText(output, candidate).replace(/\x1b\[[\d;]*m/g, ""));
   return crypto.createHash("sha256").update(normalized).digest("hex");
 }
 

@@ -462,13 +462,16 @@ function withTurnLock(action) {
       catch (error) {
         if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(error.code) || Date.now() >= deadline) throw error;
         const held = readJson(path.join(lock, "owner.json"));
-        if (held?.host === owner.host && Number.isSafeInteger(held.pid) && held.pid > 0) {
+        if (held?.host === owner.host && Number.isSafeInteger(held.pid) && held.pid > 0
+          && typeof held.id === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(held.id)) {
           try { process.kill(held.pid, 0); }
           catch (failure) {
-            // A nonempty tombstone prevents stale contenders from moving
-            // a new owner's directory after a competing crash recovery.
+            // All contenders for one dead owner must target the same
+            // nonempty tombstone. A later crash gets its own directory.
             if (failure.code === "ESRCH") {
-              try { fs.renameSync(lock, lock + ".dead." + hash(held)); continue; } catch {}
+              const current = readJson(path.join(lock, "owner.json"));
+              if (current?.id !== held.id || current.pid !== held.pid || current.host !== held.host) continue;
+              try { fs.renameSync(lock, lock + ".dead." + held.id); continue; } catch {}
             }
           }
         }
@@ -763,23 +766,32 @@ function claudeStatusline() {
   const totalInput = numeric(data?.context_window, "total_input_tokens");
   const totalOutput = numeric(data?.context_window, "total_output_tokens");
   const model = data?.model?.id || data?.model?.display_name || null;
-  const current = currentLaunch("claude");
-  if (current && pct !== null) {
-    writeTelemetryAndMaybeRequest("claude", sessionId, pct, "claude-statusline", {
-      context_window: contextWindow,
-      total_input_tokens: totalInput,
-      total_output_tokens: totalOutput,
-      model,
+  const totals = tokenTotals(data.context_window?.total_input_tokens, data.context_window?.total_output_tokens);
+  const key = hash(JSON.stringify([sessionId, totals, pct, model]));
+  try {
+    withTurnLock(() => {
+      if (!currentLaunch("claude")) return;
+      const turn = hasTaskReviewActivity() ? null : captureProviderTurn("claude", sessionId, key);
+      // A newer cumulative reading can acquire the lock first. Ignore the
+      // older callback without opening a gap or replacing newer telemetry.
+      const prior = turn?.previous;
+      if (prior && totals && totals.input <= prior.input && totals.output <= prior.output
+        && (totals.input < prior.input || totals.output < prior.output)) return;
+      if (pct !== null) {
+        writeTelemetryAndMaybeRequest("claude", sessionId, pct, "claude-statusline", {
+          context_window: contextWindow,
+          total_input_tokens: totalInput,
+          total_output_tokens: totalOutput,
+          model,
+        });
+      }
+      recordProviderTurn(turn, totals);
     });
-  }
-  if (current && !hasTaskReviewActivity()) {
-    const totals = tokenTotals(data.context_window?.total_input_tokens, data.context_window?.total_output_tokens);
-    const key = hash(JSON.stringify([sessionId, totals, pct, model]));
-    recordProviderTurn(captureProviderTurn("claude", sessionId, key), totals);
-  }
-  if (!runOriginalClaudeStatusline(raw)) {
-    const shown = pct === null ? "--" : Math.round(pct);
-    process.stdout.write(`[WK ctx ${shown}%]\n`);
+  } finally {
+    if (!runOriginalClaudeStatusline(raw)) {
+      const shown = pct === null ? "--" : Math.round(pct);
+      process.stdout.write(`[WK ctx ${shown}%]\n`);
+    }
   }
 }
 

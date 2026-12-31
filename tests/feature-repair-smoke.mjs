@@ -31,13 +31,13 @@ const quality = () => JSON.parse(fs.readFileSync(path.join(project, ".agent-core
 const finding = (id, file) => ({ id, file, severity: "P1", line: 1, title: "Incorrect value",
   trigger: "Read value", impact: "Wrong value displayed", evidence: "Observed 1", recommendation: "Use 2" });
 let patch;
-async function check(fixes = [], findings = []) {
+async function check(fixes = [], findings = [], gaps = []) {
   return runFeatureReview(project, { taskId: "FIX", fixes }, async file => {
     const context = JSON.parse(fs.readFileSync(file));
     patch = fs.readFileSync(context.change_evidence, "utf8");
     return { provenance: { provider: "codex" }, report: {
       summary: "Traced the selected exports.", files_reviewed: context.files, features_reviewed: context.affected,
-      findings, verification_gaps: [], prior_findings: context.previous_findings.map(({ id }) =>
+      findings, verification_gaps: gaps, prior_findings: context.previous_findings.map(({ id }) =>
         ({ id, status: "RESOLVED", evidence: "The repaired value is now returned." })),
     } };
   });
@@ -210,9 +210,25 @@ try {
   assert.match(invalid.reasons[0], /evidence was modified/);
   assert.equal(quality().feature_links?.length ?? 0, 0);
   fs.writeFileSync(artifact, original);
+  // A second full review with an integration gap must neither close the
+  // verified finding nor replace its original comparison point.
+  const blocked = review(4);
+  assert.equal(blocked.verdict, "VERIFICATION BLOCKED");
+  assert(blocked.reasons.includes("Missing integration coverage."));
+  assert.notEqual(quality().code_review.report_path, full.report_path);
+  assert.equal(quality().finding_ledger.entries[0].review_key, full.run_id);
+  assert.equal(quality().finding_ledger.entries[0].status, "VERIFIED");
+  fs.unlinkSync(artifact);
+  const ambiguous = review(4, "--incremental");
+  assert.equal(ambiguous.action, "SELECT_FIX");
+  assert.match(ambiguous.reasons[0], /--fix <provider> --depends-on <caller>/);
+  assert.equal(quality().feature_links?.length ?? 0, 0);
+  assert.equal(quality().finding_ledger.entries[0].status, "VERIFIED");
+  fs.writeFileSync(artifact, original);
   assert.deepEqual(review(0, "--incremental").files, callers);
   assert.deepEqual(quality().feature_links, [["inbox.js", "dashboard.js"]]);
   assert.equal(quality().finding_ledger.entries[0].status, "RESOLVED");
+  assert.deepEqual(quality().finding_ledger.observations, []);
   assert.notEqual(quality().code_review.status, "PASS");
   value("inbox.js", 3);
   run(process.execPath, ["check.mjs"], 1);
@@ -234,6 +250,21 @@ try {
   git("commit", "-qam", "restore the provider default");
   assert.equal(record("VIEW", "inbox.js").action, "REVIEW_FIXES");
   assert.deepEqual(review(0, "--incremental").files, callers);
+  assert.deepEqual(quality().feature_links, [["inbox.js", "dashboard.js"]]);
+
+  // A partial scoped inspection records the defect without advancing the
+  // baseline. A run ID alone cannot distinguish the two sides of this link.
+  work("start", "--force", "--classification", "SMALL", "--pr-bound");
+  work("update", "--status", "IMPLEMENTING", "--agent", "worker");
+  put("dashboard.js", dynamic);
+  value("inbox.js", 1);
+  git("commit", "-qam", "restore dynamic defect");
+  await check(["dashboard.js"], [finding("PARTIAL", "dashboard.js")], ["Missing integration coverage."]);
+  value("inbox.js", 2);
+  assert.equal(record("PARTIAL", "inbox.js").action, "REVIEW_FIXES");
+  assert.equal(review(4, "--incremental").action, "SELECT_FIX");
+  assert.equal(quality().feature_links?.length ?? 0, 0);
+  assert.deepEqual(review(0, "--fix", "inbox.js", "--depends-on", "dashboard.js").files, callers);
   assert.deepEqual(quality().feature_links, [["inbox.js", "dashboard.js"]]);
   console.log("Scoped repairs passed (unchanged callers, separate links, Git versions, resume, ID ownership).");
 } finally {

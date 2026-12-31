@@ -14,6 +14,17 @@ const attempt = (ledger, id, passed, strategy) => recordAttempt(ledger, id, {
 const cosmetic = finding("STYLE", "P3"), first = finding("ACCOUNT", "P1");
 const urgent = finding("ROOM", "P0"), second = finding("SCORE", "P1");
 const original = review([cosmetic, first, urgent, second]);
+// Each unresolved run retains only its own reference. A scoped confirmation
+// must not discard the full review that still owns another finding.
+const receipt = id => ({ report_path: id + ".json", artifact_digest: "digest-" + id });
+let mixed = updateLedger(null, original, "a", receipt("a"));
+mixed = updateLedger(mixed, review([first], [disposition("ACCOUNT", "OPEN")]), "b", receipt("b"));
+mixed = updateLedger(mixed, review([], [], true), "c", receipt("c"));
+assert.deepEqual(mixed.observations, [{ run_id: "a", ...receipt("a") }, { run_id: "b", ...receipt("b") }]);
+mixed = updateLedger(mixed, review([], [disposition("ACCOUNT", "RESOLVED")]), "scoped");
+assert.deepEqual(mixed.observations, [{ run_id: "a", ...receipt("a") }]);
+mixed = updateLedger(mixed, review([], ["ROOM", "SCORE"].map(id => disposition(id, "RESOLVED"))), "confirmed");
+assert.deepEqual(mixed.observations, []);
 const init = updateLedger(null, original, "review-1");
 assert.equal(nextFinding(init).id, "ROOM");
 assert.equal(nextFinding(init).file, urgent.file);

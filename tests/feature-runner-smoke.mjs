@@ -131,10 +131,58 @@ try {
     assert.deepEqual(deleted, ["added.js"]);
     assert.match(patch, /-export const added = 42;/);
   }
+
+  // A reviewed addition can become recoverable after an identical commit.
+  // Reuse must preserve the original review and retain the new comparison
+  // point for both explicit deletion review and its incremental retry.
+  const receipt = runId => work("show").job.quality.feature_reviews.find(r => r.run_id === runId);
+  put("added.js", "export const staged = 43;\n");
+  git("add", "added.js");
+  const staged = await check("added.js");
+  const beforeReuse = calls;
+  assert.equal((await check("added.js")).reused, true);
+  assert.equal(receipt(staged.run_id).covered_head, null);
+  git("commit", "-qm", "commit reviewed addition");
+  const covered = git("rev-parse", "HEAD").trim();
+  assert.equal((await check("added.js")).reused, true);
+  assert.equal(calls, beforeReuse);
+  assert.equal(receipt(staged.run_id).covered_head, covered);
+  git("rm", "-q", "added.js");
+  git("commit", "-qm", "delete reviewed addition");
+  const blocked = await check("added.js", null, [], ["Retry required."]);
+  assert.equal(blocked.verdict, "VERIFICATION BLOCKED");
+  assert.equal(calls, beforeReuse + 1);
+  assert.deepEqual(deleted, ["added.js"]);
+  assert.match(patch, /-export const staged = 43;/);
+  assert.equal(receipt(blocked.run_id).covered_head, covered);
+  assert.equal((await check()).verdict, "FEATURES REVIEWED");
+  assert.equal(calls, beforeReuse + 2);
+  assert.deepEqual(deleted, ["added.js"]);
+  assert.match(patch, /-export const staged = 43;/);
+
+  // A commit that changes either the blob or the executable bit requires
+  // another inspection and cannot supply the staged review's comparison.
+  for (const change of ["contents", "mode"]) {
+    put("added.js", "export const original = 44;\n");
+    git("add", "added.js");
+    assert.equal((await check("added.js")).verdict, "FEATURES REVIEWED");
+    if (change === "mode") git("update-index", "--chmod=+x", "added.js");
+    else {
+      put("added.js", "export const changed = 45;\n");
+      git("add", "added.js");
+    }
+    git("commit", "-qm", "commit different " + change);
+    const different = await check("added.js", null, [], ["Changed input."]);
+    assert.equal(different.verdict, "VERIFICATION BLOCKED");
+    assert.equal(receipt(different.run_id).covered_head, null);
+    git("rm", "-qf", "added.js");
+    git("commit", "-qm", "remove different " + change);
+  }
   // A never-committed export cannot be recovered once removed. Do not
   // dispatch a review with an empty patch or advance the existing receipt.
   put("added.js", "export const localOnly = true;\n");
   assert.equal((await check("added.js")).verdict, "FEATURES REVIEWED");
+  assert.equal((await check("added.js")).reused, true);
   fs.unlinkSync(path.join(project, "added.js"));
   const beforeGap = calls;
   const gap = await check("added.js");

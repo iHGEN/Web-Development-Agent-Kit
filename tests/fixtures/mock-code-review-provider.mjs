@@ -384,6 +384,17 @@ const sectionOrder = ["committed", "staged", "unstaged"].map(name => changeEvide
 assert(sectionOrder.every((offset, index) => offset >= 0 && (index === 0 || offset > sectionOrder[index - 1])), "Complete ordered diff sections are missing.");
 if (mode === "repair-pairs") {
   assert(changeEvidence.includes("dashboard.js") && changeEvidence.includes("inbox.js"));
+  if (context.previous_findings.some(f => f.id === "VIEW")) {
+    assert.match(fs.readFileSync("inbox.js", "utf8"), /value = 2/);
+    const report = {
+      schema_version: 1, summary: "Integration coverage is incomplete.", files_reviewed: context.snapshot.files,
+      requirements: context.requirements.map(({ id }) => ({ id, status: "BLOCKED", evidence: "Integration check unavailable." })),
+      scenarios: [], boundaries: [], findings: [], verification_gaps: ["Missing integration coverage."],
+      prior_findings: [{ id: "VIEW", status: "RESOLVED", evidence: "The inbox now exports 2." }],
+    };
+    console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(report) } }));
+    process.exit(0);
+  }
   assert.match(fs.readFileSync("inbox.js", "utf8"), /value = 1/);
   const report = {
     schema_version: 1, summary: "Dashboard displays the wrong value.", files_reviewed: context.snapshot.files,

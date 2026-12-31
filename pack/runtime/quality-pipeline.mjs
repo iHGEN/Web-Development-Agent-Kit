@@ -729,7 +729,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
         quality.finding_ledger = {
           ...updateLedger(quality.finding_ledger, {
             ...result.envelope.report, blocked: result.verdict === "VERIFICATION BLOCKED",
-          }, result.envelope.run_id),
+          }, result.envelope.run_id, { report_path: reportPath, artifact_digest: result.digest }),
           base: snapshot.base,
         };
       }

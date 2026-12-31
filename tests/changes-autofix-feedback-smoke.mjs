@@ -47,7 +47,7 @@ function assertRedacted(prompt) {
 
 async function scenario(name, {
   persistent = false, unsupportedReporter = null, viaNpm = false, verboseFailure = null, largeDiagnostics = false,
-  missingEvidence = null, repeatedReview = false, exhaust = false, testReporter = "tap", changingAssertion = false,
+  missingEvidence = null, repeatedReview = false, exhaust = false, testReporter = "tap", changingAssertion = "",
 } = {}) {
   const project = path.join(root, name);
   const remote = path.join(root, `${name}-remote.git`);
@@ -83,7 +83,8 @@ async function scenario(name, {
       'import assert from "node:assert/strict";',
       'import { value } from "../src/feature.mjs";',
       'const actual = Number(process.env.WEB_KIT_FEEDBACK_ACTUAL || value);',
-      `test(process.env.WEB_KIT_FEEDBACK_CASE || "feature behavior", () => assert.equal(actual, 1, "${assertionMarker}"));`,
+      `const message = process.env.WEB_KIT_FEEDBACK_MESSAGE || "${assertionMarker}";`,
+      'test(process.env.WEB_KIT_FEEDBACK_CASE || "feature behavior", () => assert.equal(actual, 1, message));',
       "",
     ].join("\n"));
     if (viaNpm) {
@@ -154,12 +155,15 @@ async function scenario(name, {
             const reporter = unsupportedReporter && (checks === 1 || exhaust) ? unsupportedReporter : testReporter;
             const useNpm = viaNpm && (!unsupportedReporter || reporter === unsupportedReporter);
             const args = testArgs(reporter);
-            const actual = changingAssertion ? (checks === 1 ? "429" : "503") : "";
+            const observed = checks === 1 ? "429" : "503";
+            const actual = changingAssertion === "value" ? observed : "";
+            const message = changingAssertion === "message" ? `${assertionMarker}\n✖ reconnect (${observed}ms)`
+              : changingAssertion === "nested" ? `${assertionMarker}\nnot ok 1 - reconnect\n  ---\n  duration_ms: ${observed}\n  ...` : "";
             const testCase = verboseFailure === "different" && checks === 2 ? "service-availability" : "rate-limit";
             const result = spawnSync(useNpm ? "npm" : process.execPath, useNpm ? ["test"] : args, {
               cwd, encoding: "utf8", windowsHide: true, timeout: 10000, shell: useNpm && process.platform === "win32",
               env: { ...process.env, WEB_KIT_FEEDBACK_CASE: verboseFailure ? testCase : "", WEB_KIT_FEEDBACK_ACTUAL: actual,
-                npm_config_offline: "true", npm_config_update_notifier: "false" },
+                WEB_KIT_FEEDBACK_MESSAGE: message, npm_config_offline: "true", npm_config_update_notifier: "false" },
             });
             assert.ifError(result.error);
             assert.equal(result.status, shouldRepair() ? 0 : 1);
@@ -167,6 +171,7 @@ async function scenario(name, {
             if (persistent) {
               const plain = result.stdout.replace(/\x1b\[[\d;]*m/g, "");
               assert(plain.includes(`${actual || "2"} !== 1`) || plain.includes(`actual: ${actual || "2"}`), name);
+              if (message) assert(plain.includes(`✖ reconnect (${observed}ms)`) || plain.includes(`duration_ms: ${observed}\n`), name);
             }
             const sensitiveDiagnostics = `\n${providerSecret}\n${environmentSecret}\npassword=${passwordSecret}\n`
               + JSON.stringify({ password: quotedSecrets[0], api_key: quotedSecrets[1], apiKey: quotedSecrets[2], "api-key": quotedSecrets[3] })
@@ -260,18 +265,28 @@ try {
     return true;
   };
   const fingerprint = output => verificationOutputDigest(output, root);
-  const results = time => `  ✔ test (5ms) (${time}ms)\r\n  ﹣ skip (${time}ms) # reason (8ms)\r\n`
-    + `\x1b[31m✖ failed \x1b[90m(${time}ms)\x1b[39m\r\nℹ duration_ms ${time}\r\n`;
+  const results = time => `  ✔ test (5ms) # desc (${time}ms)\r\n  ﹣ skip (${time}ms) # reason (8ms)\r\n`
+    + `⚠ other (${time}ms) # pending (9ms)\r\n\x1b[31m✖ failed \x1b[90m(${time}ms)\x1b[39m\r\nℹ duration_ms ${time}\r\n`
+    + `\r\n✖ failing tests:\r\n\r\ntest at task.js:1:1\r\n⚠ other (${time}ms) # pending (9ms)\r\n  Error: failure\r\n`;
   assert.equal(fingerprint(results(7)), fingerprint(results(19.87)));
   assert.notEqual(fingerprint(results(7)), fingerprint(results(7).replace("5ms", "9ms")));
   assert.notEqual(fingerprint(results(7)), fingerprint(results(7).replace("8ms", "9ms")));
+  assert.notEqual(fingerprint(results(7)), fingerprint(results(7).replaceAll("9ms", "10ms")));
   assert.notEqual(fingerprint("AssertionError: slow (429ms)"), fingerprint("AssertionError: slow (503ms)"));
   assert.notEqual(fingerprint("    duration_ms: 429"), fingerprint("    duration_ms: 503"));
+  const junit = time => `<testsuites>\r\n\t<testsuite name="suite" time="0.${time}" timestamp="2026-01-01T12:00:${time}.000Z">\r\n`
+    + `\t\t<testcase name="check" time="0.${time}"><failure>time="429"</failure></testcase>\r\n`
+    + `\t</testsuite>\r\n\t<!-- duration_ms ${time} -->\r\n</testsuites>`;
+  assert.equal(fingerprint(junit(10)), fingerprint(junit(12)));
+  assert.notEqual(fingerprint(junit(10)), fingerprint(junit(10).replace("429", "503")));
+  const quotedTap = time => junit(time).replace('time="429"', "\nTAP version 13\n");
+  assert.equal(fingerprint(quotedTap(10)), fingerprint(quotedTap(12)));
   for (const [testReporter, viaNpm, changingAssertion] of [
-    ["default", true, false], ["default", false, false], ["tap", true, false], ["spec", false, false],
-    ["default", true, true], ["tap", false, true],
+    ["default", true], ["default", false], ["tap", true], ["spec", false], ["junit", true],
+    ["default", true, "value"], ["tap", false, "value"],
+    ["tap", false, "message"], ["spec", false, "message"], ["junit", false, "message"], ["tap", false, "nested"],
   ]) {
-    const name = `${viaNpm ? "npm" : "direct"}-${testReporter}-${changingAssertion ? "changing" : "repeated"}`;
+    const name = `${viaNpm ? "npm" : "direct"}-${testReporter}-${changingAssertion || "repeated"}`;
     const result = await scenario(name, { persistent: true, viaNpm, testReporter, changingAssertion });
     assert.equal(result.prompts + 1, changingAssertion ? 7 : 5, name);
   }
@@ -292,7 +307,7 @@ try {
   await scenario("persistent-review", { repeatedReview: true });
   const blocked = await scenario("persistent-failure", { persistent: true, largeDiagnostics: true });
   process.stdout.write = write;
-  console.log(`Auto-fix verification feedback: PASS (real TAP failure repaired in ${repaired.attempts} passes; direct and npm-wrapped non-TAP reporters corrected in 2 verifications, 1 fixer; repeated default/spec/TAP failures stopped at 2 attempts; distinct assertions and verbose failures reached pass 3; missing-event/check diagnostics recovered; persistent failure blocked after ${blocked.attempts}; bounded and redacted diagnostic handoff).`);
+  console.log(`Auto-fix verification feedback: PASS (real TAP failure repaired in ${repaired.attempts} passes; direct and npm-wrapped non-TAP reporters corrected in 2 verifications, 1 fixer; repeated default/spec/TAP/JUnit failures stopped at 2 attempts; distinct multiline assertions and verbose failures reached pass 3; missing-event/check diagnostics recovered; persistent failure blocked after ${blocked.attempts}; bounded and redacted diagnostic handoff).`);
 } finally {
   process.stdout.write = write;
   if (previousSecret === undefined) delete process.env.WEB_KIT_FEEDBACK_TEST_API_KEY;

@@ -156,6 +156,21 @@ export function coveredHead(record) {
   return record?.covered_head ?? (record?.status === "REVIEWED" ? record.head ?? null : null);
 }
 
+// Equivalent staging and publication need no new inspection. Once Git has
+// the exact reviewed inputs, keep that commit for a future revert or deletion.
+export function rememberCommitted(quality, state) {
+  const selected = new Set(state.affected);
+  let updated = false;
+  for (const record of quality.feature_reviews) {
+    if (!selected.has(record.id)) continue;
+    const head = state.committedHead(record.id);
+    if (!head || coveredHead(record) === head) continue;
+    record.covered_head = head;
+    updated = true;
+  }
+  return updated;
+}
+
 export function markFeatures(job, state, ids, status, runId, complete) {
   const records = new Map((job.quality.feature_reviews || []).map(r => [r.id, r]));
   for (const id of ids) {

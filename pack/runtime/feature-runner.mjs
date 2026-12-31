@@ -4,7 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { planImpact } from "./feature-impact.mjs";
-import { featureState, markFeatures, coveredHead, workingVersions, advanceBaseline } from "./feature-state.mjs";
+import { featureState, markFeatures, coveredHead, rememberCommitted, workingVersions, advanceBaseline } from "./feature-state.mjs";
 import { validateFeatureReport } from "./feature-review.mjs";
 import { loadJob, writeJob } from "./work-progress.mjs";
 import { sourceDigest, invalidateReview } from "./quality-pipeline.mjs";
@@ -13,17 +13,22 @@ import { updateLedger } from "./finding-ledger.mjs";
 
 // The full report already persists its observation point, even on failure.
 // Use it only for findings from that exact run, never as feature approval.
-function fullObservation(project, job, snapshot, repairs) {
-  const review = job.quality.code_review;
-  if (!review?.artifact_digest || !repairs.some(r => review.report_path?.endsWith("/" + r.review_key + ".json"))) return null;
-  const receipt = loadReviewArtifact(project, review.report_path, review.artifact_digest);
-  if (receipt.task_id !== job.task_id || receipt.snapshot.repository_root !== snapshot.repository_root
+function fullObservation(project, job, snapshot, runId, review) {
+  if (!review?.artifact_digest || !review.report_path?.endsWith("/" + runId + ".json")) return null;
+  let receipt;
+  try {
+    receipt = loadReviewArtifact(project, review.report_path, review.artifact_digest);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+  if (receipt.run_id !== runId || receipt.task_id !== job.task_id || receipt.snapshot.repository_root !== snapshot.repository_root
     || receipt.snapshot.branch !== snapshot.branch || !Array.isArray(receipt.snapshot.publication_state)) {
     throw new Error("Invalid repair observation.");
   }
   const heads = new Map(receipt.snapshot.publication_state.map(p =>
     [p.file, p.variants || p.head_entry !== p.working_entry ? null : receipt.snapshot.head]));
-  return { run: receipt.run_id, versions: new Map(workingVersions(receipt.snapshot)), heads };
+  return { versions: new Map(workingVersions(receipt.snapshot)), heads };
 }
 
 function writePatch(snapshot, state, job, directory) {
@@ -97,12 +102,23 @@ export async function runFeatureReview(project, options, invoke) {
   const observedReverts = new Map();
   if (options.repairs?.length) {
     fixes = [];
-    const observation = fullObservation(project, job, snapshot, options.repairs);
+    const references = new Map(quality.finding_ledger?.observations?.map(ref => [ref.run_id, ref]));
+    const observations = new Map();
     for (const repair of options.repairs) {
-      const observed = observation && observation.run === repair.review_key;
-      const edited = repair.files.filter(file => observed
+      const run = repair.review_key;
+      // Older ledgers may have only the current full report. Its run ID must match.
+      const reference = references.get(run) ?? quality.code_review;
+      if (!observations.has(run)) observations.set(run, fullObservation(project, job, snapshot, run, reference));
+      const observation = observations.get(run);
+      const edited = repair.files.filter(file => observation
         ? versions.get(file) !== observation.versions.get(file) : changed.has(file));
-      if (observed) for (const file of edited) {
+      // A missing observation or no distinguishable edit cannot identify a
+      // provider among several inputs. Do not persist a guessed direction.
+      if (repair.files.length > 1 && (!edited.length || (!observation && !reference?.scoped))) {
+        return { ...base, verdict: "NOT READY", action: "SELECT_FIX", files: repair.files,
+          reasons: ["Select the edited provider for " + repair.id + " with --fix <provider> --depends-on <caller>."] };
+      }
+      if (observation) for (const file of edited) {
         if (!versions.has(file)) observedReverts.set(file, observation.heads.get(file));
       }
       const roots = edited.length ? edited : repair.files.filter(file => versions.has(file));
@@ -134,7 +150,10 @@ export async function runFeatureReview(project, options, invoke) {
   if (!files.length || !affected.length) throw new Error("Select a changed file or feature with --fix.");
   const known = quality.known_findings || [];
   const previous = known.filter(f => files.includes(f.file));
-  if (!previous.some(f => f.severity !== "P3") && affected.every(id => state.status(id) === "REVIEWED")) {
+  // Check normalized Git blobs and modes as well as the worktree digest.
+  if (!previous.some(f => f.severity !== "P3") && !files.some(file => changed.has(file))
+    && affected.every(id => state.status(id) === "REVIEWED")) {
+    if (rememberCommitted(quality, state)) writeJob(project, job);
     return { ...base, verdict: "FEATURES REVIEWED", affected, files, reused: true };
   }
   const runId = randomUUID();
@@ -181,7 +200,8 @@ export async function runFeatureReview(project, options, invoke) {
     for (const finding of report.findings) remaining.set(finding.id, finding);
     quality.known_findings = [...remaining.values()];
     quality.finding_ledger = {
-      ...updateLedger(quality.finding_ledger, { ...report, blocked: !complete }, runId), base: snapshot.base,
+      ...updateLedger(quality.finding_ledger, { ...report, blocked: !complete }, runId, complete ? { scoped: true } : null),
+      base: snapshot.base,
     };
     // A downstream defect must not reopen a provider that passed inspection.
     // Incomplete coverage cannot certify even the seemingly clean subset.
