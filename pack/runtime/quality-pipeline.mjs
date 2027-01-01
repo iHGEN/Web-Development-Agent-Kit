@@ -9,7 +9,7 @@ import { captureReviewSnapshot, reviewContextDigest, validateReviewArtifact,
   readSpecificationFile as relativeSafeFile, specificationDigest as specDigest } from "./review-contract.mjs";
 import { resolveCheckCommand } from "./check-command.mjs";
 import { assertSpecKitArtifactsCurrent } from "./speckit-artifacts.mjs";
-import { captureBaseline, contractDigest, describeExecution, executedScript, executionReasons, measureChanges, openChecks, proofReasons, recordOutcome,
+import { captureBaseline, contractDigest, describeExecution, executedScript, executionKey, executionReasons, measureChanges, openChecks, proofReasons, recordOutcome,
   reportOpenItems, resolveNamedFile, unrunnableChecks, validationReasons } from "./proof-of-done.mjs";
 import { recordImplementationAuthor, sameAgent, validAgent } from "./task-ownership.mjs";
 import { requirementsForStep, validateWork } from "./work-validator.mjs";
@@ -223,7 +223,7 @@ function packageScripts(project) {
 function lastChecks(quality) {
   const map = new Map();
   // A registered ID may reuse another script's name, so key on what actually ran.
-  for (const record of quality.checks) if (!record.superseded) map.set(record.script + "\0" + (executedScript(record) ? describeExecution(record) : ""), record);
+  for (const record of quality.checks) if (!record.superseded) map.set(record.script + "\0" + (executedScript(record) ? executionKey(record) : ""), record);
   return [...map.values()];
 }
 
@@ -278,7 +278,13 @@ export function transferReasons(job, project, unfinished = false) {
 }
 // A review-only task promised to change nothing, so a changed project cannot be closed as one.
 function reviewOnlyEdits(job, project) {
-  if (job.proof?.reason !== "review-only" || !job.proof.baseline) return [];
+  if (job.proof?.reason !== "review-only") return [];
+  // A PR reviewer answers these; nothing in a plain review-only task can.
+  const open = job.pr_bound ? [] : (job.open_items || []).map(item => `${item.from} handed this review over as unfinished: ${item.missing}. Finish it in a new review-only task.`);
+  return [...open, ...readOnlyReasons(job, project)];
+}
+function readOnlyReasons(job, project) {
+  if (!job.proof.baseline) return [];
   try {
     const files = measureChanges(project, job.proof.baseline).files.map(change => change.file);
     return files.length ? [`Files changed during this review-only task: ${files.slice(0, 5).join(", ")}. If this task changed them, start an implementation task. If someone else did, review the current code in a new review-only task.`] : [];
@@ -767,6 +773,7 @@ export function runQualityCommand(project, command, args, loadJob, writeJob) {
     return { task_id: job.task_id, ...record, files_changed: (early.changes?.files || []).map(change => change.file) };
   } else if (command === "handoff") {
     if (!job.proof?.baseline) throw new Error("This task has no starting snapshot, so a handoff cannot be verified.");
+    if (job.proof.reason === "review-only" && !job.pr_bound) throw new Error('A review-only task changes no files, so a handoff cannot be verified or answered later. Record the next reviewer with: update --agent <name> --next "<what is still to review>". Close the task only when everything is reviewed.');
     if (["--result", "--evidence"].some(name => args.some(value => value === name || value.startsWith(name + "=")))) throw new Error("handoff verifies the step itself; it does not accept a claimed result.");
     const builder = job.implementation?.last_author || job.current_agent;
     const named = String(arg(args, "--from") || "").trim();

@@ -67,17 +67,47 @@ function fileHash(project, relative) {
   // The mode is part of the content: making a script executable is a real change.
   return (stat.mode & 0o111 ? "x:" : "") + sha(fs.readFileSync(file));
 }
-function differsFrom(root, commit) {
+// What differs from a commit, and which submodules belong to this repository. The
+// parent's own list is not enough: Git settings can hide edits inside a submodule,
+// and a submodule can be checked out or removed without the parent changing.
+function scan(root, commit) {
   const list = output => output.split("\0").filter(Boolean);
-  const changed = list(git(root, ["diff", "--name-only", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", "-z", commit, "--"]));
-  const untracked = list(git(root, ["ls-files", "--others", "--exclude-standard", "-z"]));
+  // --ignore-submodules=dirty: only their commits here. measure() visits each one itself.
+  const changed = list(git(root, ["diff", "--name-only", "--no-renames", "--no-ext-diff", "--ignore-submodules=dirty", "-z", commit, "--"]));
+  const untracked = list(git(root, ["ls-files", "--others", "--exclude-standard", "-z"])).map(file => file.replace(/\/$/, ""));
+  const links = new Map();
+  const flagged = [];
+  for (const entry of list(git(root, ["ls-files", "-v", "--stage", "-z"]))) {
+    const [, tag, mode, object, file] = /^(.) (\d+) ([a-f0-9]+) \d\t([\s\S]*)$/.exec(entry);
+    if (mode === "160000") links.set(file, object);
+    else if (tag === "S" || tag !== tag.toUpperCase()) flagged.push({ file, sparse: /s/i.test(tag) });
+  }
+  const hidden = hiddenEdits(root, commit, flagged);
   // Git does not look inside a submodule folder that is not checked out, so list its files here.
-  const links = list(git(root, ["ls-files", "--stage", "-z"])).filter(entry => entry.startsWith("160000 ")).map(entry => entry.slice(entry.indexOf("\t") + 1));
-  const loose = links.filter(link => fs.statSync(path.join(root, link), { throwIfNoEntry: false })?.isDirectory() && !isRepository(path.join(root, link)))
+  const loose = [...links.keys()].filter(link => fs.statSync(path.join(root, link), { throwIfNoEntry: false })?.isDirectory() && !isRepository(path.join(root, link)))
     .flatMap(link => plainFiles(path.join(root, link)).map(file => link + "/" + file));
-  const files = [...new Set([...changed, ...untracked, ...loose])].filter(file => !kitFile(file)).sort();
+  const files = [...new Set([...changed, ...untracked, ...hidden, ...loose])].filter(file => !kitFile(file)).sort();
   if (files.length > MAX_FILES) throw new Error("Task changes exceed " + MAX_FILES + " files; cannot measure them safely.");
-  return files;
+  return { files, links, hidden: new Set(hidden) };
+}
+// Files marked assume-unchanged or skip-worktree are left out of every Git diff.
+function hiddenEdits(root, commit, flagged) {
+  if (!flagged.length) return [];
+  const original = new Map(git(root, ["ls-tree", "-r", "-z", commit]).split("\0").filter(Boolean).map(entry => [entry.slice(entry.indexOf("\t") + 1), entry.split(/[ \t]/)[2]]));
+  const present = [];
+  const edited = [];
+  for (const { file, sparse } of flagged) {
+    const stat = fs.lstatSync(path.join(root, file), { throwIfNoEntry: false });
+    if (stat?.isFile()) present.push(file);
+    // A sparse checkout leaves files out on purpose.
+    else if (stat || !sparse) edited.push(file);
+  }
+  // Bounded lists keep Windows command lines within their limit.
+  for (let i = 0; i < present.length; i += 50) {
+    const names = present.slice(i, i + 50);
+    git(root, ["hash-object", "--", ...names]).trim().split("\n").forEach((object, index) => { if (object !== original.get(names[index])) edited.push(names[index]); });
+  }
+  return edited;
 }
 function plainFiles(project) {
   const files = [];
@@ -95,6 +125,12 @@ function plainFiles(project) {
   return files.sort();
 }
 const hashes = (project, files) => Object.fromEntries(files.map(file => [file, fileHash(project, file)]));
+// A submodule that is not checked out has no files, so its recorded commit is its content.
+const stateOf = (root, file, links) => {
+  const hash = fileHash(root, file);
+  return links.has(file) && (hash === null || hash === "directory") ? `${hash === null ? "missing" : "empty"}:${links.get(file)}` : hash;
+};
+const checkedOut = hash => Boolean(hash?.startsWith("commit:"));
 
 const snapshotFile = (project, hash) => path.join(project, ".agent-core", "state", "snapshots", hash.replace(/[^a-z0-9]/gi, "-") + ".gz");
 function readText(file) {
@@ -108,7 +144,7 @@ function readText(file) {
 // Git cannot return text that was never committed, so keep a bounded copy of it.
 // Without this, one agent's uncommitted work looks like the next agent's work.
 function keepStartingText(project, root, baseline, used = { bytes: 0 }) {
-  for (const [name, nested] of Object.entries(baseline.repositories || {})) keepStartingText(project, path.join(root, name), nested, used);
+  for (const [name, nested] of Object.entries(baseline.repositories || {})) if (nested) keepStartingText(project, path.join(root, name), nested, used);
   for (const [file, hash] of Object.entries(baseline.files)) {
     if (!hash || secretFile(file)) continue;
     const full = path.join(root, file);
@@ -139,28 +175,47 @@ export function captureBaseline(project, { keepText = true } = {}) {
 }
 function repositoryBaseline(root) {
   const commit = headCommit(root);
-  const files = hashes(root, differsFrom(root, commit));
-  // A submodule that already held edits needs its own starting point.
+  const { files: names, links } = scan(root, commit);
+  const files = {};
+  // Every submodule and nested repository has its own starting point; null means it was not checked out.
   const repositories = {};
-  for (const [file, hash] of Object.entries(files)) if (hash?.startsWith("commit:")) repositories[file] = repositoryBaseline(path.join(root, file));
+  for (const name of new Set([...names, ...links.keys()])) {
+    const state = stateOf(root, name, links);
+    if (checkedOut(state)) repositories[name] = repositoryBaseline(path.join(root, name));
+    else {
+      if (links.has(name)) repositories[name] = null;
+      if (names.includes(name)) files[name] = state;
+    }
+  }
   return { mode: "git", commit, files, repositories };
 }
 // Where a submodule or nested repository stood at the start.
 function nestedStart(root, baseline, name) {
-  if (baseline.repositories?.[name]) return { commit: baseline.repositories[name].commit, baseline: baseline.repositories[name] };
-  const linked = /^160000 commit ([a-f0-9]+)\t/.exec(git(root, ["--literal-pathspecs", "ls-tree", "-z", baseline.commit, "--", name.replace(/\/$/, "")]))?.[1] || null;
+  const known = baseline.repositories?.[name];
+  if (known) return { commit: known.commit, baseline: known };
+  const linked = /^160000 commit ([a-f0-9]+)\t/.exec(git(root, ["--literal-pathspecs", "ls-tree", "-z", baseline.commit, "--", name]))?.[1] || null;
   // A repository that is new here counts as one change; only its uncommitted files are listed.
   return { commit: linked, baseline: { mode: "git", commit: linked || headCommit(path.join(root, name)), files: {} } };
 }
+const heldEdits = baseline => Object.keys(baseline.files).length > 0 || Object.values(baseline.repositories || {}).some(nested => nested && heldEdits(nested));
 function measure(root, baseline, prefix = "") {
-  const now = baseline.mode === "git" ? differsFrom(root, baseline.commit) : plainFiles(root);
+  const { files: now, links, hidden } = baseline.mode === "git" ? scan(root, baseline.commit) : { files: plainFiles(root), links: new Map(), hidden: new Set() };
+  const listed = new Set([...now, ...Object.keys(baseline.files)]);
   const files = [];
-  const repositories = [{ prefix, root, baseline }];
-  for (const file of [...new Set([...now, ...Object.keys(baseline.files)])].sort()) {
-    const current = fileHash(root, file);
-    if (current?.startsWith("commit:")) {
+  // Submodules that were checked out or removed since the start: no file was written,
+  // but a test result from before says nothing about the project as it is now.
+  const checkouts = [];
+  const repositories = [{ prefix, root, baseline, hidden }];
+  const visited = [];
+  for (const file of [...new Set([...listed, ...links.keys(), ...Object.keys(baseline.repositories || {})])].sort()) {
+    if (visited.some(name => file.startsWith(name + "/"))) continue;
+    const current = stateOf(root, file, links);
+    const known = baseline.repositories?.[file];
+    if (checkedOut(current)) {
+      visited.push(file);
       const start = nestedStart(root, baseline, file);
-      const inside = prefix + file.replace(/\/$/, "") + "/";
+      const inside = prefix + file + "/";
+      if (known === null) checkouts.push([prefix + file, true]);
       if (current !== "commit:" + start.commit) files.push({ file: prefix + file, state: "present", hash: current });
       let nested;
       try { nested = measure(path.join(root, file), start.baseline, inside); }
@@ -170,15 +225,19 @@ function measure(root, baseline, prefix = "") {
         nested = measure(path.join(root, file), { mode: "git", commit: current.slice(7), files: {} }, inside);
       }
       files.push(...nested.files);
+      checkouts.push(...nested.checkouts);
       repositories.push(...nested.repositories);
       continue;
     }
+    if (known) checkouts.push([prefix + file, false]);
     // A file listed at the start counts only if it differs from its starting content.
-    if (Object.hasOwn(baseline.files, file) && baseline.files[file] === current) continue;
-    files.push({ file: prefix + file, state: current === null ? "deleted" : "present", hash: current });
+    // Emptying a submodule's folder counts as a change only if that discarded edits.
+    if (known ? !listed.has(file) && !heldEdits(known) : !listed.has(file) || (Object.hasOwn(baseline.files, file) && baseline.files[file] === current)) continue;
+    const gone = current === null || /^(missing|empty):/.test(current);
+    files.push({ file: prefix + file, state: gone ? "deleted" : "present", hash: gone && !links.has(file) ? null : current });
   }
   if (files.length > MAX_FILES) throw new Error("Task changes exceed " + MAX_FILES + " files; cannot measure them safely.");
-  return { files, repositories };
+  return { files, checkouts, repositories };
 }
 // The repository that holds a file, with the file's name inside it.
 function locate(changes, file) {
@@ -188,10 +247,10 @@ function locate(changes, file) {
 
 export function measureChanges(project, baseline) {
   if (!baseline || !["git", "files"].includes(baseline.mode)) throw new Error("This task has no starting snapshot, so its changes cannot be measured.");
-  const { files: changes, repositories } = measure(measurementRoot(project, baseline), baseline);
+  const { files: changes, checkouts, repositories } = measure(measurementRoot(project, baseline), baseline);
   // Planning produces documents, which do not make their writer an implementer.
   const code = changes.filter(change => !/\.(md|txt|rst|adoc)$/i.test(change.file));
-  return { files: changes, repositories, digest: sha(JSON.stringify(changes)), code_digest: sha(JSON.stringify(code)) };
+  return { files: changes, repositories, digest: sha(JSON.stringify([changes, checkouts])), code_digest: sha(JSON.stringify(code)) };
 }
 
 export const deletionMarker = file => `deleted file: ${file}`;
@@ -219,26 +278,34 @@ export function inspectEvidence(project, baseline, changes, entry) {
   const file = resolveNamedFile(project, baseline, changes, entry.file);
   const root = fs.realpathSync(measurementRoot(project, baseline));
   const change = changes.files.find(item => item.file === file);
-  let after = null;
+  // Text, null if the file is gone, or undefined if it exists but cannot be read as text.
+  let after;
   try {
     const actual = fs.realpathSync(path.join(root, file));
-    if (actual.startsWith(root + path.sep)) after = readText(actual);
-  } catch { /* deleted or missing */ }
+    if (actual.startsWith(root + path.sep)) after = readText(actual) ?? undefined;
+  } catch (error) { if (["ENOENT", "ENOTDIR"].includes(error.code)) after = null; }
   const before = change ? startingText(project, changes, file) : undefined;
   if (change?.state === "deleted" && quote === squash(deletionMarker(file))) return { file, fresh: true };
   // Images, empty files, permission changes and withheld files have no new text to quote.
-  const unquotable = after === null || !squash(after) || secretFile(file) || (typeof before === "string" && squash(before) === squash(after));
+  const unquotable = typeof after !== "string" || !squash(after) || secretFile(file) || (typeof before === "string" && squash(before) === squash(after));
   if (change?.state === "present" && unquotable && quote === squash(changeMarker(file))) return { file, fresh: true };
-  // Without the earlier text, nobody can tell a new line from an old one.
   // A short quote says little on its own, so it must be the whole file.
   const holds = value => typeof value === "string" && (quote.length >= 8 ? squash(value).includes(quote) : squash(value) === quote);
-  const now = holds(after);
-  const then = holds(before);
-  if (!quote || (!now && !then)) return null;
-  return { file, fresh: Boolean(change) && before !== undefined && now !== then };
+  if (!quote || (!holds(after) && !holds(before))) return null;
+  // Whether it is accepted and whether it is new are separate questions. New or removed
+  // means it is known to be on one side and known to be missing from the other.
+  const known = before !== undefined && after !== undefined;
+  return { file, fresh: Boolean(change) && known && contains(before, quote) !== contains(after, quote) };
+}
+// A short value such as "22" is not contained in "22.1"; a longer quote or a piece of code is matched as it is.
+function contains(value, quote) {
+  const text = squash(value || "");
+  if (quote.length >= 8 || !/^[\w.+-]+$/.test(quote)) return text.includes(quote);
+  return text.split(/[^\w.+-]+/).includes(quote);
 }
 
-function lineDiff(before, after) {
+// Stops once `limit` is exceeded: nothing after that would fit into the patch.
+function lineDiff(before, after, limit) {
   const a = before.split(/\r?\n/);
   const b = after.split(/\r?\n/);
   let head = 0;
@@ -247,21 +314,27 @@ function lineDiff(before, after) {
   while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail += 1;
   const x = a.slice(head, a.length - tail);
   const y = b.slice(head, b.length - tail);
-  const lines = a.slice(Math.max(0, head - 3), head).map(line => " " + line);
-  if (x.length * y.length > 4e6) lines.push(...x.map(line => "-" + line), ...y.map(line => "+" + line));
-  else {
+  const lines = [];
+  let size = 0;
+  // Returns false when the limit is reached. Large files must never be spread into one call.
+  const put = (sign, line) => { lines.push(sign + line); size += line.length + 2; return size <= limit; };
+  const all = (sign, values) => { for (const line of values) if (!put(sign, line)) return false; return true; };
+  const rest = () => {
+    if (x.length * y.length > 4e6) return all("-", x) && all("+", y);
     const width = y.length + 1;
     const common = new Uint32Array((x.length + 1) * width);
     for (let i = x.length - 1; i >= 0; i -= 1) for (let j = y.length - 1; j >= 0; j -= 1) {
       common[i * width + j] = x[i] === y[j] ? common[(i + 1) * width + j + 1] + 1 : Math.max(common[(i + 1) * width + j], common[i * width + j + 1]);
     }
     for (let i = 0, j = 0; i < x.length || j < y.length;) {
-      if (i < x.length && j < y.length && x[i] === y[j]) { lines.push(" " + x[i]); i += 1; j += 1; }
-      else if (j >= y.length || (i < x.length && common[(i + 1) * width + j] >= common[i * width + j + 1])) lines.push("-" + x[i++]);
-      else lines.push("+" + y[j++]);
+      if (i < x.length && j < y.length && x[i] === y[j]) { if (!put(" ", x[i])) return false; i += 1; j += 1; }
+      else if (j >= y.length || (i < x.length && common[(i + 1) * width + j] >= common[i * width + j + 1])) { if (!put("-", x[i++])) return false; }
+      else if (!put("+", y[j++])) return false;
     }
-  }
-  return [...lines, ...a.slice(a.length - tail, a.length - tail + 3).map(line => " " + line)].join("\n");
+    return true;
+  };
+  if (all(" ", a.slice(Math.max(0, head - 3), head)) && rest()) all(" ", a.slice(a.length - tail, a.length - tail + 3));
+  return lines.join("\n");
 }
 export function readPatch(project, baseline, changes, limit = 160000) {
   const top = measurementRoot(project, baseline);
@@ -281,18 +354,18 @@ export function readPatch(project, baseline, changes, limit = 160000) {
     new Set(start.mode === "git" ? git(root, ["ls-tree", "-r", "-z", "--name-only", start.commit]).split("\0") : [])]));
   for (const { file, state, hash } of changes.files) {
     if (truncated) break;
-    const { prefix, baseline: start, name } = locate(changes, file);
+    const { prefix, baseline: start, hidden, name } = locate(changes, file);
     const later = () => committed.set(prefix, [...(committed.get(prefix) || []), name]);
     if (secretFile(file)) add(`${state === "deleted" ? deletionMarker(file) : changeMarker(file)} (content withheld: it may hold secrets)\n`);
     else if (state === "deleted") { add(deletionMarker(file) + "\n"); if (!Object.hasOwn(start.files, name)) later(); }
-    else if (!Object.hasOwn(start.files, name)) {
+    else if (!Object.hasOwn(start.files, name) && !hidden.has(name)) {
       if (original.get(prefix).has(name)) later();
       else if (hash.startsWith("commit:")) add(`${changeMarker(file)} (a separate Git repository, new here, at commit ${hash.slice(7)}; read its files)\n`);
       else add(wholeFile(top, file, "new file"));
     } else {
       const before = startingText(project, changes, file);
       const after = readText(path.join(top, file));
-      if (typeof before === "string" && after !== null) add(`${changeMarker(file)}\n${lineDiff(before, after)}\n`);
+      if (typeof before === "string" && after !== null) add(`${changeMarker(file)}\n${lineDiff(before, after, limit)}\n`);
       else add(wholeFile(top, file, before === null ? "new file" : "changed file, shown in full because its earlier text was not recorded"));
     }
   }
@@ -334,7 +407,16 @@ export function executedScript(check) {
   // "bun test" is Bun's own runner, not the package script.
   return args.length === 1 && manager !== "bun" && (args[0] === "test" || (args[0] === "t" && manager !== "yarn")) ? "test" : null;
 }
-export const describeExecution = check => executedScript(check) ? `${packageManager(check)} run ${executedScript(check)}` : [check.command, ...(check.args || [])].join(" ").slice(0, 500);
+// The command as it was run. npm gives a script the same environment for "run x",
+// "run -- x" and "run-script x"; any other difference can change the result.
+function invocation(check) {
+  const command = packageManager(check) || String(check.command || "");
+  const args = (check.args || []).map(String);
+  const script = command === "npm" && ["run", "run-script"].includes(args[0]) ? args.slice(args[1] === "--" ? 2 : 1) : [];
+  return script.length === 1 && !script[0].startsWith("-") ? [command, "run", script[0]] : [command, ...args];
+}
+export const executionKey = check => JSON.stringify(invocation(check));
+export const describeExecution = check => invocation(check).map(value => /^[^\s"'\\]+$/.test(value) ? value : JSON.stringify(value)).join(" ").slice(0, 500);
 // npm init's placeholder is not a test suite and always fails.
 export function realTestScripts(scripts) {
   return Object.keys(scripts).filter(name => /^test([:_-].*)?$/.test(name) && !/no test specified/i.test(String(scripts[name])));
@@ -344,8 +426,7 @@ export function realTestScripts(scripts) {
 // really ran. Only a passing run of that same command can remove it.
 export function recordOutcome(quality, record, neverStarted) {
   quality.open_checks ??= {};
-  // Another package manager can run the same script differently, so it is another command.
-  const key = executedScript(record) ? `script:${packageManager(record)}:${executedScript(record)}` : "command:" + JSON.stringify([record.command, record.args]);
+  const key = executionKey(record);
   if (record.status === "PASS") delete quality.open_checks[key];
   // A missing tool must not hide a failure that the same command already reported.
   else if (!neverStarted || !quality.open_checks[key]) {

@@ -718,16 +718,16 @@ try {
   });
   await finding("F023 another package manager", () => {
     const { recordOutcome, describeExecution } = proofModule; const quality = {}; const run = (command, args, status) => recordOutcome(quality, { script: "x", command, args, status, at: "" }, false); const open = () => Object.keys(quality.open_checks).length;
-    run("npm", ["run", "test"], "FAIL"); for (const [command, args] of [["pnpm", ["test"]], ["pnpm", ["run", "test"]], ["yarn", ["test"]], ["bun", ["run", "test"]], ["npm", ["run", "test", "--", "-s"]]]) { run(command, args, "PASS"); assert.equal(open(), 1, command + " cleared an npm failure"); }
-    run("npm.cmd", ["test", "--silent"], "PASS"); assert.equal(open(), 0); run("pnpm", ["test"], "FAIL"); run("npm", ["test"], "PASS"); assert.equal(open(), 1); run("pnpm", ["run", "test"], "PASS"); assert.equal(open(), 0);
-    assert.equal(describeExecution({ command: "pnpm", args: ["test"] }), "pnpm run test"); assert.equal(describeExecution({ command: "npm", args: ["test"] }), "npm run test");
+    run("npm", ["run", "test"], "FAIL"); for (const [command, args] of [["pnpm", ["test"]], ["pnpm", ["run", "test"]], ["yarn", ["test"]], ["bun", ["run", "test"]], ["npm", ["test"]], ["npm", ["run", "test", "--silent"]], ["npm", ["run", "test", "--", "-s"]]]) { run(command, args, "PASS"); assert.equal(open(), 1, command + " " + args.join(" ") + " cleared an npm failure"); }
+    run("npm.cmd", ["run", "--", "test"], "PASS"); assert.equal(open(), 0); run("pnpm", ["test"], "FAIL"); run("npm", ["test"], "PASS"); assert.equal(open(), 1); run("pnpm", ["test"], "PASS"); assert.equal(open(), 0);
+    for (const [command, args, shown] of [["pnpm", ["test"], "pnpm test"], ["npm", ["test"], "npm test"], ["npm.cmd", ["run", "--", "test"], "npm run test"], ["npm", ["run", "test", "--", "a b"], 'npm run test -- "a b"']]) assert.equal(describeExecution({ command, args }), shown);
     if (process.platform === "win32") return; // Windows starts only recognized npm shims.
     const bin = path.join(root, "r4-bin"); write(bin, "pnpm", "#!/bin/sh\nexit 0\n"); fs.chmodSync(path.join(bin, "pnpm"), 0o755); const old = env.PATH; env.PATH = bin + path.delimiter + old;
     try {
       const q = newProject("r4-f023", { test: "node -e \"process.exit(1)\"" }); start(q, "T"); write(q.dir, "src/api.js", api); assert.equal(check(q, "T").status, "FAIL");
       q.ok("check-require", "--task-id", "T", "--id", "other", "--command", "pnpm", "--arg", "test"); assert.equal(q.ok("check-run", "--task-id", "T", "--check", "other").status, "PASS"); assert.match(q.fail(...done("T")), /'npm run test' last ended FAIL/);
       start(q, "M", "MEDIUM"); write(q.dir, "src/two.js", "export const second = 2;\n"); q.ok("check-require", "--task-id", "M", "--id", "other", "--command", "pnpm", "--arg", "test"); q.ok("check-run", "--task-id", "M", "--check", "other");
-      answer(pass([{ file: "src/two.js", quote: "export const second" }])); q.ok("validate-work", "--task-id", "M"); assert.equal(prompt().checks_executed_by_the_kit[0].executed, "pnpm run test");
+      answer(pass([{ file: "src/two.js", quote: "export const second" }])); q.ok("validate-work", "--task-id", "M"); assert.equal(prompt().checks_executed_by_the_kit[0].executed, "pnpm test");
     } finally { env.PATH = old; }
   });
   await finding("F024 approval older than a check that never started", async () => {
@@ -746,6 +746,73 @@ try {
     for (const size of [79000, 80000, 81000, 150000]) { const seen = patch([["a.json", "x".repeat(size)], ["b.js", "const b = 2;\n"]]); assert.equal(seen.truncated, false); assert.match(seen.text, /\+const b = 2;/, size + " characters hid the next file"); }
     const four = patch([["a.txt", "x".repeat(60000)], ...["b", "c", "d", "e"].map(name => [name + ".js", `const ${name} = 2;\n`])]); assert.equal(four.truncated, false); for (const name of ["b", "c", "d", "e"]) assert.match(four.text, new RegExp(`\\+const ${name} = 2;`));
     for (const files of [[["a.json", "x".repeat(159990)], ["b.js", "const b = 2;\n"]], [["a.json", "x".repeat(170000)]], [["b.js", "x\n".repeat(90000)]], [["a.json", "x".repeat(100000)], ["z.json", "y".repeat(100000)]]]) { const big = patch(files); assert.equal(big.truncated, true, "skipped content was not reported"); assert(big.text.length <= 160000); }
+  });
+  // Fifth review round.
+  await finding("F021 changes that the parent repository does not list", () => {
+    const make = (name, text = "module.exports = 1;\n") => { const dir = path.join(root, name); write(dir, "value.js", text); git(dir, "init", "-q", "-b", "main"); git(dir, "add", "-A"); git(dir, "commit", "-qm", "one"); return dir; };
+    const library = make("r5-library"); git(library, "submodule", "add", "-q", make("r5-inner"), "deep"); git(library, "commit", "-qm", "two");
+    const q = newProject("r5-app", { git: false, test: "node check.cjs" }); const top = path.join(root, "r5-top"); fs.mkdirSync(top); git(top, "init", "-q", "-b", "main"); fs.mkdirSync(path.join(top, "apps")); fs.renameSync(q.dir, path.join(top, "apps/web"));
+    const dir = path.join(top, "apps/web"); const shared = path.join(top, "packages/shared");
+    // Passes only if every file named in imports.json exists and exports 2 or less.
+    write(dir, "check.cjs", "for (const f of require('./imports.json')) if (require(f) > 2) process.exit(1);\n"); write(dir, "imports.json", "[]");
+    git(top, "submodule", "add", "-q", library, "packages/shared"); git(shared, "submodule", "update", "-q", "--init"); commit(top);
+    const call = args => exec(process.execPath, [path.join(dir, ".agent-core/bin/work-progress.mjs"), ...args, "--project", dir], { cwd: dir });
+    const n = { dir, ok: (...args) => { const r = call(args); assert.equal(r.status, 0, r.stderr + r.stdout); return JSON.parse(r.stdout); }, fail: (...args) => { const r = call(args); assert.notEqual(r.status, 0, "should fail: " + args.join(" ")); return r.stderr + r.stdout; } };
+    const blocked = (id, file, change) => {
+      start(n, id); write(dir, "imports.json", JSON.stringify(["../../packages/shared/" + file]) + " ".repeat(id.length));
+      if (!fs.existsSync(path.join(shared, file))) write(shared, file, "module.exports = 2;\n"); assert.equal(check(n, id).status, "PASS");
+      change(); assert.match(n.fail(...done(id)), /Tests have not passed/, id); assert.equal(check(n, id).status, "FAIL", id);
+    };
+    const edit = file => () => write(shared, file, "module.exports = 3;\n");
+    const reset = () => { for (const where of [path.join(shared, "deep"), shared]) { git(where, "reset", "-q", "--hard"); git(where, "clean", "-fdq"); } };
+    git(shared, "config", "status.showUntrackedFiles", "no"); blocked("UNTRACKED", "api.js", edit("api.js")); reset(); git(shared, "config", "--unset", "status.showUntrackedFiles");
+    git(shared, "config", "submodule.deep.ignore", "dirty"); blocked("IGNORED", "deep/value.js", edit("deep/value.js")); reset(); git(shared, "config", "--unset", "submodule.deep.ignore");
+    for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+      git(shared, "update-index", flag, "value.js"); const id = "FLAG" + flag.replace(/\W/g, ""); blocked(id, "value.js", edit("value.js"));
+      const { captureBaseline, measureChanges, readPatch } = proofModule; write(shared, "value.js", "module.exports = 1;\n"); const baseline = captureBaseline(dir); edit("value.js")();
+      const changes = measureChanges(dir, baseline); assert.deepEqual(changes.files.map(item => item.file), ["packages/shared/value.js"]); assert.match(readPatch(dir, baseline, changes).text, /\+module\.exports = 3;/);
+      git(shared, "update-index", flag.replace("--", "--no-"), "value.js"); reset();
+    }
+    // The checkout itself can go away and come back while the parent stays clean.
+    blocked("REMOVED", "value.js", () => git(top, "submodule", "deinit", "-q", "-f", "packages/shared"));
+    start(n, "ADDED"); write(dir, "imports.json", "[]   "); assert.equal(check(n, "ADDED").status, "PASS"); git(top, "submodule", "update", "-q", "--init", "--recursive"); assert.match(n.fail(...done("ADDED")), /Tests have not passed/);
+    assert.equal(check(n, "ADDED").status, "PASS"); n.ok(...done("ADDED"));
+    // Fetching a submodule to read it is not an edit.
+    git(top, "submodule", "deinit", "-q", "-f", "packages/shared"); n.ok("start", "--task-id", "READ", "--classification", "SMALL", "--review-only"); git(top, "submodule", "update", "-q", "--init"); n.ok(...done("READ"));
+  });
+  await finding("F017 a retained short line or an unreadable file", () => {
+    const { captureBaseline, measureChanges, inspectEvidence } = proofModule; const q = newProject("r5-f017", { test: "node -e 0" }); begin(q, "T"); write(q.dir, "src/go.js", "go(1);\n"); check(q, "T");
+    const claim = (from, to) => ["handoff", "--task-id", "T", "--from", from, "--to", to, "--step", "Invoke go"]; answer(pass([{ file: "src/go.js", quote: "go(1);" }], "STEP"));
+    q.ok(...claim("backend", "frontend")); q.ok(...takeover(q, "T", "frontend")); write(q.dir, "src/go.js", "go(1);\n// only a comment\n"); check(q, "T"); assert.match(q.fail(...claim("frontend", "qa")), /added or removed/);
+    const fresh = (before, after, quote) => { write(q.dir, "src/go.js", before); const baseline = captureBaseline(q.dir); write(q.dir, "src/go.js", after); return inspectEvidence(q.dir, baseline, measureChanges(q.dir, baseline), { file: "src/go.js", quote })?.fresh ?? null; };
+    for (const [before, after, quote, expected] of [["go(1);\n", "go(1); // c\n", "go(1);", false], ["go(1);//c\n", "go(1);\n", "go(1);", false], ["// c\ngo(1);\n", "go(1);\n", "go(1);", false],
+      ["go(1);\n", "go(2);\n", "go(2);", true], ["go(1);\n", "go(2);\n", "go(1);", true], ["22.1\n", "22\n", "22", true], ["22\n", "22.1\n", "22", true], ["1\n", "10\n", "10", true], ["22\n", "22\n# c\n", "22", false],
+      ["go(1);\n", "go(2);\nmore\n", "go(2);", null], ["run(1000);\n", "run(1000);\n" + "// filler\n".repeat(9e5), "run(1000);", false], ["run(1000);\n", "go(2);\n", "run(1000);", true]]) assert.equal(fresh(before, after, quote), expected, JSON.stringify([before, after.slice(0, 30), quote]));
+  });
+  await finding("F023 another npm command", () => {
+    const q = newProject("r5-f023", { test: "node test.cjs" }); write(q.dir, "test.cjs", "process.exit(process.env.npm_command === 'test' ? 0 : 1);\n"); commit(q.dir); start(q, "T"); write(q.dir, "src/api.js", api); assert.equal(check(q, "T").status, "FAIL");
+    const suite = (id, name, ...args) => { q.ok("check-require", "--task-id", id, "--id", name, "--command", "npm", ...args.map(value => "--arg=" + value)); return q.ok("check-run", "--task-id", id, "--check", name).status; };
+    assert.equal(suite("T", "suite", "test"), "PASS"); assert.match(q.fail(...done("T")), /'npm run test' last ended FAIL/);
+    // The prompt names what was really typed.
+    start(q, "M", "MEDIUM"); write(q.dir, "src/two.js", "export const second = 2;\n"); suite("M", "suite", "test"); answer(pass([{ file: "src/two.js", quote: "export const second" }])); q.ok("validate-work", "--task-id", "M"); assert.equal(prompt().checks_executed_by_the_kit[0].executed, "npm test");
+    // These three are the same command to npm, so a pass of one settles the others.
+    write(q.dir, "test.cjs", "process.exit(0);\n"); assert.equal(suite("T", "again", "run-script", "test"), "PASS"); suite("T", "suite", "test"); q.ok(...done("T"));
+  });
+  await finding("F026 an unfinished handoff of a review", () => {
+    const q = newProject("r5-f026"); q.ok("start", "--task-id", "R", "--classification", "SMALL", "--review-only"); q.ok("update", "--task-id", "R", "--status", "REVIEWING", "--agent", "reviewer");
+    for (const kind of [["--unfinished", "Review remaining files"], ["--step", "Read everything"]]) assert.match(q.fail("handoff", "--task-id", "R", "--from", "reviewer", "--to", "qa", ...kind), /review-only task/);
+    assert.equal(q.job("R").current_agent, "reviewer"); q.ok("update", "--task-id", "R", "--status", "REVIEWING", "--agent", "qa", "--next", "Review remaining files"); q.ok(...done("R"));
+    // An item recorded before this rule cannot be closed unanswered either.
+    q.ok("start", "--task-id", "OLD", "--classification", "SMALL", "--review-only"); const file = path.join(q.dir, ".agent-core/state/jobs/OLD.json"); const job = q.job("OLD"); job.open_items = [{ id: "x", from: "reviewer", missing: "Review remaining files", at: "" }]; fs.writeFileSync(file, JSON.stringify(job));
+    assert.match(q.fail(...done("OLD")), /Review remaining files/);
+  });
+  await finding("F027 a large file that was already modified", () => {
+    const q = newProject("r5-f027", { test: "node -e 0" }); const list = (value, lines) => "[\n" + ` ${value},\n`.repeat(lines) + "0\n]\n";
+    for (const [id, lines] of [["BIG", 150000], ["SMALLER", 3000]]) {
+      write(q.dir, "data.json", list(1, lines)); start(q, id, "MEDIUM"); write(q.dir, "data.json", list(2, lines)); write(q.dir, "src/api.js", api + "// " + id + "\n"); check(q, id); answer(pass([{ file: "src/api.js", quote: "// " + id }, ...step]));
+      const ran = exec(process.execPath, [path.join(q.dir, ".agent-core/bin/work-progress.mjs"), "validate-work", "--task-id", id, "--project", q.dir], { cwd: q.dir }); assert.doesNotMatch(ran.stdout + ran.stderr, /call stack/); assert(fs.existsSync(env.FAKE_SEEN), "the validator was never asked");
+      assert.equal(prompt().patch_truncated, lines > 3000); assert(prompt().patch.length <= 160000);
+    }
   });
   assert.deepEqual(broken, []);
   console.log("Proof of done smoke test passed.");
