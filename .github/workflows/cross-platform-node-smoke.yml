@@ -10,6 +10,7 @@ on:
       - "pack/**"
       - "tests/repository-search-smoke.mjs"
       - "tests/quality-pipeline-smoke.mjs"
+      - "tests/proof-of-done-smoke.mjs"
       - "tests/scope-guard-smoke.mjs"
       - "tests/pre-pr-readiness-smoke.mjs"
       - "tests/code-review-runner-smoke.mjs"
@@ -25,6 +26,7 @@ on:
       - "pack/**"
       - "tests/repository-search-smoke.mjs"
       - "tests/quality-pipeline-smoke.mjs"
+      - "tests/proof-of-done-smoke.mjs"
       - "tests/scope-guard-smoke.mjs"
       - "tests/pre-pr-readiness-smoke.mjs"
       - "tests/code-review-runner-smoke.mjs"
@@ -37,6 +39,31 @@ permissions:
   contents: read
 
 jobs:
+  # Its own job: every case starts several processes, which is slow on Windows.
+  proof-of-done:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Proof of done smoke
+        run: node tests/proof-of-done-smoke.mjs
+
   node-runtime:
     strategy:
       fail-fast: false
@@ -82,6 +109,7 @@ jobs:
           node --check pack/runtime/quality-pipeline.mjs
           node --check pack/rules/scope-guard.mjs
           node --check tests/quality-pipeline-smoke.mjs
+          node --check tests/proof-of-done-smoke.mjs
           node --check tests/scope-guard-smoke.mjs
           node --check tests/pre-pr-readiness-smoke.mjs
           node --check tests/code-review-runner-smoke.mjs

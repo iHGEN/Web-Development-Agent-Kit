@@ -8,6 +8,17 @@ Independently prove that an agent completed its assigned approved step correctly
 
 Validation artifacts only; read-only by default.
 
+## How this role really runs
+
+It checks **one step**, when one agent passes work to another:
+
+```bash
+node .agent-core/bin/work-progress.mjs handoff --task-id <id> --from <agent> --to <agent> --step "<what was finished>" [--file <changed-file>]
+node .agent-core/bin/work-progress.mjs handoff --task-id <id> --from <agent> --to <agent> --unfinished "<what is missing>"
+```
+
+The command measures what really changed since the previous verified handoff, then opens a separate read-only session to compare the claim with the code. Until it answers `VERIFIED`, the next agent cannot take over the implementation. Unfinished work may be handed over only with `--unfinished`, and the next agent sees what is missing. Never play this role inside the session that wrote the code. The finished task is checked separately by the Final Integration Validator.
+
 ## When this gate runs
 
 Run after **every code-changing implementation step** and every agent handoff that another step depends on.

@@ -351,6 +351,46 @@ The report exposes three independent dimensions: requirements fidelity, engineer
 
 See `.agent-core/rules/requirements-quality.md` for the formal contract, capabilities and limitations.
 
+## Proof of done: an agent cannot approve its own work
+
+Agents sometimes report work they did not finish. Every new task now records a starting snapshot, and `DONE` is refused until the project itself shows the work:
+
+| Check | Who decides |
+|---|---|
+| Files really changed since the task started | Measured from the whole Git repository, including shared packages outside the app and files inside Git submodules (or file contents without Git) |
+| Tests pass on the current code | Executed by Web Kit |
+| Each requirement, and the whole original request, is really implemented and connected | A separate read-only AI session |
+| The validator's evidence is real | Web Kit checks that every quoted line exists and that the change itself is quoted |
+
+```bash
+node .agent-core/bin/work-progress.mjs start --task-id TASK-050 --classification MEDIUM --local-only \
+  --title "Login page" --request "Add a login page with email and password"
+node .agent-core/bin/work-progress.mjs check-run --task-id TASK-050 --script test
+node .agent-core/bin/work-progress.mjs validate-work --task-id TASK-050
+```
+
+`validate-work` prefers the assistant that is not running the command: Codex checks Claude's work, and Claude checks work started elsewhere. It needs a signed-in Codex or Claude Code (2.1.248 or later). Small single-agent tasks with a passing check do not need it, and PR-bound tasks keep using `code-review.mjs`. An administrator's managed Claude hooks still run in the validator session. To separate one agent's uncommitted work from the next, Web Kit keeps bounded text copies of files that were already modified in `.agent-core/state/snapshots`. Git ignores that folder, and files that usually hold secrets, such as `.env` and private keys, are left out of these copies and of the text sent to the validator. The read-only session can still open files in the repository. These records are evidence, not a security boundary: someone who can edit `.agent-core/state` can alter them.
+
+**Between agents.** An agent cannot pass on work it never did. The next agent is blocked until the step is verified or openly marked unfinished:
+
+```bash
+node .agent-core/bin/work-progress.mjs handoff --task-id TASK-050 --from backend-developer --to frontend-developer \
+  --step "POST /api/login checks the password" --file src/api/login.ts
+node .agent-core/bin/work-progress.mjs handoff --task-id TASK-050 --from backend-developer --to frontend-developer \
+  --unfinished "Password reset is not built yet"
+```
+
+`handoff` checks one step (Handoff Validator) and `validate-work` checks the finished task (Final Integration Validator). This applies to agents recorded in the task with `--agent`; Web Kit cannot see an agent switch that is never recorded.
+
+Optional for Claude Code: when Claude says a tracked task is finished but it is not proven, send it back once with the missing items.
+
+```bash
+node .agent-core/bin/stop-gate.mjs --install     # adds one Stop hook to .claude/settings.json
+node .agent-core/bin/stop-gate.mjs --uninstall
+```
+
+Tasks created before this version keep their earlier rules.
+
 ## Job progress and project/application status
 
 Web Kit tracks the current AI task separately from the whole application/project.

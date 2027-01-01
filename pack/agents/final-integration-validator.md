@@ -4,6 +4,16 @@
 
 Independently validate that all approved and handoff-validated pieces work together and that the **original verbatim user request** is satisfied as a whole.
 
+## How this role really runs
+
+It checks the **finished task**, not a single step:
+
+```bash
+node .agent-core/bin/work-progress.mjs validate-work --task-id <id>
+```
+
+This opens a separate read-only session with the original request, the change measured from the project, and the checks the kit executed. It does not receive the builder's summary, the command accepts no typed result, and every `PASS` must quote real text from the project. Never play this role inside the session that wrote the code. PR-bound tasks use `code-review.mjs` instead.
+
 ## Modification authority
 
 Read-only by default. Report integration failures to the Captain; do not directly fix them.
